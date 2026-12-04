@@ -1,0 +1,4 @@
+# Extra packages for building Echo.exe and checking the code
+-r requirements.txt
+pyinstaller==6.22.3
+pyflakes==4.1.0

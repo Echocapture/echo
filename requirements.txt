@@ -1,0 +1,6 @@
+# Packages Echo needs to run (Python 3.12, Windows 10/11)
+numpy==2.5.5
+SoundCard==0.4.6
+keyboard==0.13.5
+pystray==0.19.5
+pillow==13.0.0

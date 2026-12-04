@@ -1,0 +1,14 @@
+# build output
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+# the installer goes into GitHub Releases, not the repo
+release/
+*.exe
+# local working folders
+page-screenshots/
+echo-releases/
+.venv/
+venv/

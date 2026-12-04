@@ -1,0 +1,42 @@
+name: Bug report
+description: Something in Echo isn't working right
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for taking the time to report this! The more detail, the faster it can be fixed.
+  - type: input
+    id: version
+    attributes:
+      label: Echo version
+      description: Right-click Echo's tray icon; the version is at the top of the menu.
+      placeholder: Beta V40
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows version and graphics card
+      placeholder: Windows 11, NVIDIA RTX 3060
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game or app (if it matters)
+      placeholder: Valorant, borderless window
+  - type: textarea
+    id: log
+    attributes:
+      label: Echo's log
+      description: >
+        Press Win + R, type %LOCALAPPDATA%\Echo and open log.txt. Paste the last 30 or so lines.
+        Have a quick look first: it can contain your folder names.
+      render: text

@@ -1,0 +1,457 @@
+# Echo - free game capture for Windows. https://github.com/Echocapture/echo
+# Copyright (C) 2026 Echocapture and contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# This program is free software: you can redistribute it and/or modify it under the terms of
+# the GNU General Public License as published by the Free Software Foundation, either version 3
+# of the License, or (at your option) any later version. It comes WITHOUT ANY WARRANTY; see the
+# LICENSE file for details.
+
+"""Echo's media engine: recent captures, thumbnails, muted preview playback, trimming,
+cover pictures (reading) and deleting to the Recycle Bin. No UI code lives here."""
+
+import ctypes
+import io
+import logging
+import os
+import queue
+import re
+import subprocess
+import threading
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+from PIL import Image
+
+log = logging.getLogger("Echo")
+NO_WINDOW = 0x08000000
+VIDEO_EXT = {".mp4"}
+IMAGE_EXT = {".png", ".jpg", ".jpeg"}
+THUMB_W = 480
+
+
+def _ff(ff, args, timeout=60):
+    return subprocess.run([ff, "-hide_banner", "-v", "error", *args], capture_output=True,
+                          timeout=timeout, creationflags=NO_WINDOW)
+
+
+def probe(ff, path):
+    """Return (duration seconds, has cover picture, (width, height)) for a video."""
+    r = subprocess.run([ff, "-hide_banner", "-i", str(path)], capture_output=True, timeout=20,
+                       creationflags=NO_WINDOW)
+    err = r.stderr.decode(errors="ignore")
+    m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", err)
+    dur = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
+    m = re.search(r"Video:[^\n]*?\b(\d{2,5})x(\d{2,5})\b", err)
+    size = (int(m[1]), int(m[2])) if m else (1920, 1080)
+    return dur, "(attached pic)" in err, size
+
+
+def frame_at(ff, path, t, width=THUMB_W, cover=False):
+    """One frame of a video as a PIL image (or its cover picture)."""
+    if cover:
+        args = ["-i", str(path), "-map", "0:v:1"]
+    else:
+        args = ["-ss", f"{max(0.0, t):.3f}", "-i", str(path), "-map", "0:v:0"]
+    args += ["-frames:v", "1", "-vf", f"scale={width}:-2", "-f", "image2pipe", "-c:v", "png", "-"]
+    r = _ff(ff, args, timeout=30)
+    if not r.stdout:
+        return None
+    return Image.open(io.BytesIO(r.stdout)).convert("RGB")
+
+
+def filmstrip(ff, path, dur, count, height):
+    """`count` evenly spaced frames, as one wide image (for the trim timeline)."""
+    if dur <= 0:
+        return None
+    rate = count / max(dur, 0.1)
+    r = _ff(ff, ["-i", str(path), "-map", "0:v:0", "-an", "-vf",
+                 f"fps={rate:.5f},scale=-2:{height},tile={count}x1", "-frames:v", "1",
+                 "-f", "image2pipe", "-c:v", "png", "-"], timeout=120)
+    return Image.open(io.BytesIO(r.stdout)).convert("RGB") if r.stdout else None
+
+
+def image_thumb(path, width=THUMB_W):
+    with Image.open(path) as im:
+        im.draft("RGB", (width, width))
+        im = im.convert("RGB")
+        return im.resize((width, max(1, round(width * im.height / im.width))), Image.BILINEAR)
+
+
+def encoder_args(enc, quality):
+    q = str(quality)
+    return {
+        "nvenc": ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", q, "-b:v", "0"],
+        "amf": ["-c:v", "h264_amf", "-rc", "cqp", "-qp_i", q, "-qp_p", q],
+        "qsv": ["-c:v", "h264_qsv", "-global_quality", q],
+    }.get(enc, ["-c:v", "libx264", "-preset", "veryfast", "-crf", q])
+
+
+def safe_replace(src, dst, tries=40):
+    """os.replace that waits while another program briefly holds the file (NVIDIA's gallery,
+    Windows Search and antivirus all open brand-new videos for a moment)."""
+    for i in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.25)
+
+
+def trim(ff, src, a, b, out, enc, quality):
+    """Cut [a, b] seconds of src into a new file. Re-encodes so the cut is frame-exact."""
+    tmp = out.with_name(out.name + ".part")
+    r = _ff(ff, ["-y", "-ss", f"{a:.3f}", "-i", str(src), "-t", f"{b - a:.3f}",
+                 "-map", "0:v:0", "-map", "0:a?", *encoder_args(enc, quality), "-pix_fmt", "yuv420p",
+                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", str(tmp)],
+            timeout=3600)
+    if r.returncode != 0 or not tmp.exists():
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(r.stderr.decode(errors="ignore")[-300:] or "ffmpeg failed")
+    safe_replace(tmp, out)
+
+
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_ushort),
+                ("fAnyOperationsAborted", wintypes.BOOL), ("hNameMappings", ctypes.c_void_p),
+                ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+
+# FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING: to the Recycle
+# Bin without questions - but if a drive has no Recycle Bin, Windows asks before deleting for good.
+RECYCLE_FLAGS = 0x40 | 0x10 | 0x4 | 0x400 | 0x4000
+
+
+def recycle(path):
+    """Move a file to the Recycle Bin (it can be restored from there)."""
+    op = _SHFILEOPSTRUCTW(None, 3, str(path) + "\0", None, RECYCLE_FLAGS, False, None, None)
+    res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if res != 0 or op.fAnyOperationsAborted or Path(path).exists():
+        raise RuntimeError(f"Couldn't move it to the Recycle Bin (error {res}).")
+
+
+class Capture:
+    def __init__(self, path, mtime):
+        self.path = path
+        self.mtime = mtime
+        self.kind = "video" if path.suffix.lower() in VIDEO_EXT else "image"
+        self.dur = 0.0
+        self.size = (1920, 1080)
+        self.cover = False
+        self.thumb = None
+        self.ready = False
+
+    @property
+    def title(self):
+        return self.path.stem
+
+
+class Gallery:
+    """Knows the newest captures and makes their thumbnails in the background."""
+
+    def __init__(self, ff, folders, on_change):
+        self.ff = ff
+        self.folders = folders  # callable -> list of folders to look in
+        self.on_change = on_change
+        self._cache = {}
+        self._lock = threading.Lock()
+        self._todo = queue.Queue()
+        self._scan = None             # (when, [(mtime, path), ...]) newest first
+        self._scanning = False
+        threading.Thread(target=self._worker, daemon=True, name="thumbs").start()
+        self._rescan()                # know the latest captures before the menu is first opened
+
+    def _scan_files(self):
+        files = []
+        exts = VIDEO_EXT | IMAGE_EXT
+
+        def scan(folder, depth):
+            try:
+                with os.scandir(folder) as it:
+                    for e in it:
+                        if e.is_file() and os.path.splitext(e.name)[1].lower() in exts:
+                            files.append((e.stat().st_mtime, Path(e.path)))
+                        elif depth and e.is_dir():
+                            scan(e.path, depth - 1)  # one level down: the per-game folders
+            except OSError:
+                pass
+
+        for folder in {Path(f) for f in self.folders()}:
+            scan(folder, 1)
+        files.sort(reverse=True)
+        return files
+
+    def _rescan(self):
+        """Walk the save folders in the background. A sleeping external drive can take seconds
+        to spin up, and the menu must never wait for that: it shows what it knew, then updates."""
+        with self._lock:
+            if self._scanning:
+                return
+            self._scanning = True
+
+        def run():
+            try:
+                files = self._scan_files()
+            finally:
+                with self._lock:
+                    self._scanning = False
+            old = self._scan[1] if self._scan else None
+            self._scan = (time.monotonic(), files)
+            if old is None or old[:200] != files[:200]:   # first scan, or something changed
+                self.on_change()
+        threading.Thread(target=run, daemon=True, name="scan").start()
+
+    def recent(self, n=6):
+        # Answer straight away from the last scan (never touching the disk on the UI thread);
+        # if that scan is more than a moment old, refresh it in the background.
+        cached = self._scan
+        if not cached or time.monotonic() - cached[0] >= 1.5:
+            self._rescan()
+        files = cached[1] if cached else []
+        out = []
+        with self._lock:
+            for mtime, p in files[:n]:
+                c = self._cache.get(p)
+                if c is None or c.mtime != mtime:
+                    c = self._cache[p] = Capture(p, mtime)
+                    self._todo.put(c)
+                out.append(c)
+            if len(self._cache) > 40:  # forget old entries so memory stays small
+                keep = {c.path for c in out}
+                for k in [k for k in self._cache if k not in keep][:len(self._cache) - 40]:
+                    del self._cache[k]
+        return out
+
+    def prime(self, path, thumb, dur=0.0):
+        """Called right after Echo saves something, so it shows up instantly."""
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return
+        cached = self._scan
+        if cached:   # put it at the front of the known list (no need to walk the folders again)
+            files = [(mtime, Path(path))] + [f for f in cached[1] if f[1] != Path(path)]
+            self._scan = (cached[0], files)
+        c = Capture(path, mtime)
+        c.thumb, c.dur, c.ready = thumb, dur, thumb is not None
+        with self._lock:
+            self._cache[path] = c
+        if not c.ready or (c.kind == "video" and not dur):
+            self._todo.put(c)
+
+    def refresh(self, c):
+        """Re-read one capture (after its cover changed or it was deleted)."""
+        cached = self._scan
+        if cached:
+            files = []
+            for mtime, p in cached[1]:
+                if p == c.path:
+                    try:
+                        mtime = p.stat().st_mtime      # cover changed: new time
+                    except OSError:
+                        continue                       # deleted: drop it
+                files.append((mtime, p))
+            files.sort(key=lambda f: f[0], reverse=True)
+            self._scan = (cached[0], files)
+        with self._lock:
+            self._cache.pop(c.path, None)
+        self._rescan()
+
+    def _worker(self):
+        while True:
+            c = self._todo.get()
+            try:
+                if c.kind == "video":
+                    c.dur, c.cover, c.size = probe(self.ff, c.path)
+                    if c.thumb is None:
+                        c.thumb = frame_at(self.ff, c.path, 0, cover=True) if c.cover else None
+                        if c.thumb is None:
+                            c.thumb = frame_at(self.ff, c.path, max(0.0, c.dur - 0.5))
+                elif c.thumb is None:
+                    c.thumb = image_thumb(c.path)
+                    with Image.open(c.path) as im:
+                        c.size = im.size
+            except Exception:
+                log.exception("thumbnail failed for %s", c.path)
+            c.ready = True
+            self.on_change()
+
+
+class VideoPlayer:
+    """Plays a clip muted as raw BGRA frames (decoded by ffmpeg in the background),
+    looping between `a` and `b`. The UI reads `.frame` whenever `.frame_id` changes."""
+
+    def __init__(self, ff, path, size, fps=60):
+        self.ff, self.path, self.size, self.fps = ff, str(path), size, fps
+        self.frame = None
+        self.frame_id = 0
+        self.pos = 0.0
+        self.a, self.b = 0.0, None
+        self.paused = False
+        self._gen = 0
+        self._proc = None
+        self._aproc = None
+        self.volume = 0.8      # 0..1, read live by the sound thread
+        self.sound = True
+
+    def play(self, a=0.0, b=None, start=None):
+        self.a, self.b = a, b
+        self.paused = False
+        self._gen += 1
+        self._kill()
+        threading.Thread(target=self._run, args=(self._gen, a if start is None else start),
+                         daemon=True, name="player").start()
+
+    def stop(self):
+        self._gen += 1
+        self._kill()
+        self.frame = None
+
+    def _kill(self):
+        for attr in ("_proc", "_aproc"):
+            p = getattr(self, attr)
+            setattr(self, attr, None)
+            if p and p.poll() is None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+
+    def _audio(self, gen, t, dur, go):
+        """The clip's sound, started together with the first video frame. Pauses with the
+        video and follows the volume live. Plays on the default speakers/headset."""
+        import ctypes
+        import numpy as np
+        import soundcard as sc  # load before joining COM: soundcard's import treats that as an error
+        ctypes.windll.ole32.CoInitializeEx(None, 0)
+        args = [self.ff, "-hide_banner", "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", self.path,
+                "-map", "0:a:0", "-vn"]
+        if dur is not None:
+            args += ["-t", f"{max(0.2, dur):.3f}"]
+        args += ["-f", "s16le", "-ac", "2", "-ar", "48000", "-"]
+        try:
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    creationflags=NO_WINDOW, bufsize=0)
+        except OSError:
+            return
+        self._aproc = proc
+        # sound gets first call on the CPU, so busy video drawing can't make it stutter
+        ctypes.windll.kernel32.SetThreadPriority(ctypes.windll.kernel32.GetCurrentThread(), 2)
+        chunk = 4096 * 4  # ~85 ms of 48 kHz stereo 16-bit
+        try:
+            first = proc.stdout.read(chunk)
+            if not first:
+                return  # the clip has no sound
+            with sc.default_speaker().player(samplerate=48000, channels=2) as out:
+                if not go.wait(10) or gen != self._gen:
+                    return
+                # soundcard's player crackles unless it is handed same-size pieces of at most
+                # ~2000 frames (measured), so the sound goes out in exact 960-frame (20 ms) pieces;
+                # whatever is left over waits for the next read instead of being played alone.
+                piece_bytes = 960 * 4
+                pending = first
+                ended = False
+                while gen == self._gen:
+                    whole = len(pending) - len(pending) % piece_bytes
+                    if ended:
+                        whole = len(pending) - len(pending) % 4  # play the very end too
+                    for i in range(0, whole, piece_bytes):
+                        while self.paused and gen == self._gen:
+                            time.sleep(0.02)
+                        if gen != self._gen:
+                            break
+                        a = np.frombuffer(pending[i:min(i + piece_bytes, whole)], "<i2").reshape(-1, 2)
+                        out.play(a.astype(np.float32) * (self.volume / 32768.0))
+                    pending = pending[whole:]
+                    if ended:
+                        break
+                    more = proc.stdout.read(chunk)
+                    if not more:
+                        ended = True
+                    pending += more
+        except Exception:
+            log.exception("preview sound failed")
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def _read_into(self, stream, buf):
+        """Fill buf completely from the pipe; False at the end of the stream."""
+        view, got = memoryview(buf), 0
+        while got < len(buf):
+            n = stream.readinto(view[got:])
+            if not n:
+                return False
+            got += n
+        return True
+
+    def _run(self, gen, t):
+        # precise timers while a video plays (Windows' default ticks are 15.6 ms, which makes
+        # 60 fps frames land unevenly); switched back as soon as playback ends
+        winmm = ctypes.windll.winmm
+        winmm.timeBeginPeriod(1)
+        try:
+            self._play_loop(gen, t)
+        finally:
+            winmm.timeEndPeriod(1)
+
+    def _play_loop(self, gen, t):
+        w, h = self.size
+        nbytes = w * h * 4
+        # Three reusable frame buffers instead of a new 5 MB block per frame: the UI shows
+        # one while the next is being filled, so memory stays flat during playback.
+        bufs = [bytearray(nbytes) for _ in range(3)]
+        k = 0
+        while gen == self._gen:
+            args = [self.ff, "-hide_banner", "-v", "error", "-hwaccel", "auto",
+                    "-ss", f"{max(0.0, t):.3f}", "-i", self.path, "-map", "0:v:0", "-an"]
+            if self.b is not None:
+                args += ["-t", f"{max(0.2, self.b - t):.3f}"]
+            args += ["-vf", f"fps={self.fps},scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2", "-pix_fmt", "bgra", "-f", "rawvideo", "-"]
+            try:
+                p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     creationflags=NO_WINDOW, bufsize=0)
+            except OSError:
+                return
+            self._proc = p
+            go = threading.Event()  # sound starts together with the first picture
+            if self.sound:
+                threading.Thread(target=self._audio, daemon=True, name="preview-sound",
+                                 args=(gen, t, None if self.b is None else self.b - t, go)).start()
+            start, n = time.perf_counter(), 0
+            while gen == self._gen:
+                buf = bufs[k]
+                k = (k + 1) % len(bufs)
+                try:
+                    if not self._read_into(p.stdout, buf):
+                        break
+                except (OSError, ValueError):
+                    break
+                if n == 0:
+                    start = time.perf_counter()
+                    go.set()
+                delay = start + n / self.fps - time.perf_counter()
+                if delay > 0:
+                    time.sleep(delay)
+                while self.paused and gen == self._gen:
+                    time.sleep(0.03)
+                    start += 0.03
+                if gen != self._gen:
+                    break
+                self.frame, self.pos = buf, t + n / self.fps
+                self.frame_id += 1
+                n += 1
+            try:
+                p.kill()
+                p.stdout.close()
+            except OSError:
+                pass
+            if n == 0 and gen == self._gen:
+                time.sleep(0.3)  # nothing decoded: don't spin
+            t = self.a  # loop back to the start of the range
