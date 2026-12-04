@@ -49,11 +49,15 @@ Free and open source · Windows 10 & 11 (64-bit) · [What's new](https://github.
 
 ![Settings](images/5-settings.png)
 
+**Menu styles.** Pick a look in Settings → Look → Menu style: Classic, Midnight, Neon, Sunset, Forest or Light. Each one styles the menu, Settings, notices and tray menu together, and the menu changes as you pick.
+
+![The six menu styles](images/8-menu-styles.png)
+
 **Notices.** A small notice confirms every save; click it to see the file. While you record, a REC timer shows how long it's been going.
 
 <p align="center"><img src="images/6-notices.png" width="560" alt="Recording, screenshot and clip notices"></p>
 
-**The tray icon.** Click it to open the menu; right-click it for your captures folder, Settings and updates.
+**The tray icon.** Click it to open the menu; right-click it for your captures folder, Settings, updates and **What's new** in your version.
 
 <p align="center"><img src="images/7-tray-menu.png" width="420" alt="The tray menu"></p>
 

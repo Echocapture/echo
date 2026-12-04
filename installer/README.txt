@@ -1,4 +1,4 @@
-ECHO BETA V41
+ECHO BETA V42
 =============
 
 Echo quietly keeps the last 15 minutes of your screen and sound in the
@@ -21,7 +21,7 @@ On the right, the GEAR opens Settings.
 
 Echo also has an icon in the system tray (by the clock, maybe under the ^ arrow).
 Click it to open the menu; right-click it to open your captures folder,
-Settings, check for updates, or quit Echo. Quitting during a recording saves the recording first,
+Settings, check for updates, see what's new in your version, or quit Echo. Quitting during a recording saves the recording first,
 and a clip that's still saving is finished before Echo closes.
 
 Arrow keys (or A/D) move, Enter selects, Esc goes back. The mouse works too.
@@ -94,7 +94,11 @@ GOOD TO KNOW
   "Update now": Echo downloads the update, installs it and starts again by
   itself in a few seconds. Your settings and captures are kept. Missed the
   notice? Right-click the tray icon > "Check for updates". Echo also checks
-  once a day; turn that off in Settings > System.
+  once a day; turn that off in Settings > System. To see what changed in the
+  version you have, right-click the tray icon > "What's new".
+- Menu style: Settings > Look > "Menu style" changes how the menu, Settings,
+  notices and tray menu look: Classic, Midnight, Neon, Sunset, Forest or Light.
+  The menu changes as you pick, so you can try them all.
 - Saving to an external drive? If it isn't connected when you save, Echo saves on
   this PC instead (Videos\Echo) and says so, so nothing is lost.
 - Works with windowed and borderless games. In exclusive fullscreen the menu may

@@ -43,7 +43,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V41"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V42"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -83,6 +83,7 @@ DEFAULTS = {
     "save_folder": "",
     "per_game_folders": True,
     "check_updates": True,
+    "menu_style": "classic",   # how the menu looks: a key of THEMES
     "capture_mode": "always",  # "always", or "games": keep recent gameplay only while a game is in front
     "game_apps": [],           # apps (.exe names) the user said are games
     "not_game_apps": [],       # ... and ones they said are not
@@ -719,6 +720,33 @@ def fetch_update_info(feed=None, timeout=10):
     if not (info["url"].startswith("https://") or info["url"].startswith(("http://127.0.0.1", "http://localhost"))):
         return None
     return info
+
+
+RELEASES_PAGE = f"https://github.com/{UPDATE_REPO}/releases" if UPDATE_REPO else ""
+NEWS_CACHE = DATA / "whatsnew.json"
+
+
+def fetch_whats_new(version=None, timeout=10):
+    """The changes in `version` (the one you have), from its GitHub release. Kept on disk once
+    read, so it opens instantly (and offline) next time. Raises if it can't be read."""
+    version = version or APP_VERSION
+    try:
+        cached = json.loads(NEWS_CACHE.read_text(encoding="utf-8"))
+        if cached.get("version") == version and cached.get("changes"):
+            return cached["changes"]
+    except (OSError, ValueError, AttributeError):
+        pass
+    if not UPDATE_REPO:
+        raise RuntimeError("no release page")
+    tag = version.replace(" ", "-")
+    with _web(f"https://api.github.com/repos/{UPDATE_REPO}/releases/tags/{tag}", timeout) as r:
+        data = json.loads(r.read(2_000_000).decode("utf-8"))
+    changes = release_changes(data.get("body")) or ["Fixes and improvements."]
+    try:
+        NEWS_CACHE.write_text(json.dumps({"version": version, "changes": changes}), encoding="utf-8")
+    except OSError:
+        pass
+    return changes
 
 
 def download_update(info, progress=lambda got, total: None):
@@ -1369,9 +1397,9 @@ def glow_sprite(dia):
     def make():
         pad = int(dia * 0.5)
         im = Image.new("RGBA", (dia + 2 * pad,) * 2, (0, 0, 0, 0))
-        ImageDraw.Draw(im).ellipse((pad, pad, pad + dia, pad + dia), fill=(255, 255, 255, 105))
+        ImageDraw.Draw(im).ellipse((pad, pad, pad + dia, pad + dia), fill=(*T["glow"], T["glow_a"]))
         return im.filter(ImageFilter.GaussianBlur(pad / 2.4))
-    return _cached(("glow", dia), make)
+    return _cached(("glow", dia, T["glow"], T["glow_a"]), make)
 
 
 def echo_icon(size):
@@ -1432,6 +1460,58 @@ def ellipsize(text, font, maxw):
 
 WHITE = (255, 255, 255, 255)
 INK = (14, 15, 20, 255)
+
+# Menu styles: each one is a complete look for the menu, Settings, notices and the tray menu.
+#   fg: text and thin lines     shade: the menu's backdrop      panel: notices and tray menu
+#   card: preview frame, arrows tile: empty thumbnails          strip: empty trim timeline
+#   accent: the highlight       on: text/icons on the highlight glow: the soft light behind it
+THEMES = {
+    "classic": dict(name="Classic", fg=(255, 255, 255), shade=(5, 6, 10), panel=(13, 14, 19),
+                    card=(20, 21, 27), tile=(34, 36, 44), strip=(38, 40, 48),
+                    accent=(255, 255, 255), on=(14, 15, 20), glow=(255, 255, 255), glow_a=105),
+    "midnight": dict(name="Midnight", fg=(236, 243, 255), shade=(5, 10, 26), panel=(11, 17, 36),
+                     card=(16, 24, 48), tile=(28, 40, 70), strip=(32, 45, 78),
+                     accent=(150, 200, 255), on=(6, 14, 32), glow=(120, 180, 255), glow_a=120),
+    "neon": dict(name="Neon", fg=(255, 255, 255), shade=(4, 3, 10), panel=(12, 9, 22),
+                 card=(18, 13, 32), tile=(34, 26, 56), strip=(38, 30, 62),
+                 accent=(255, 64, 170), on=(255, 255, 255), glow=(0, 225, 255), glow_a=140),
+    "sunset": dict(name="Sunset", fg=(255, 244, 236), shade=(14, 7, 6), panel=(26, 15, 12),
+                   card=(34, 20, 16), tile=(56, 36, 30), strip=(62, 40, 34),
+                   accent=(255, 152, 72), on=(32, 14, 6), glow=(255, 120, 60), glow_a=125),
+    "forest": dict(name="Forest", fg=(238, 255, 246), shade=(4, 12, 9), panel=(10, 22, 17),
+                   card=(14, 30, 23), tile=(28, 50, 40), strip=(32, 56, 44),
+                   accent=(120, 230, 170), on=(5, 24, 14), glow=(90, 220, 150), glow_a=115),
+    "light": dict(name="Light", fg=(22, 24, 30), shade=(238, 240, 245), panel=(248, 249, 252),
+                  card=(255, 255, 255), tile=(222, 225, 232), strip=(212, 216, 224),
+                  accent=(24, 26, 34), on=(255, 255, 255), glow=(70, 80, 110), glow_a=70),
+}
+T = {}
+
+
+def set_theme(key):
+    """Switch every drawing to the menu style `key` (unknown names fall back to Classic)."""
+    T.clear()
+    T.update(THEMES.get(key) or THEMES["classic"])
+    T["key"] = key if key in THEMES else "classic"
+
+
+def fg(a=255):
+    return (*T["fg"], a)
+
+
+def acc(a=255):
+    return (*T["accent"], a)
+
+
+def on_acc(a=255):
+    return (*T["on"], a)
+
+
+def bgc(part, a=255):
+    return (*T[part], a)
+
+
+set_theme("classic")
 RED = (255, 70, 70, 255)
 GREEN = (80, 220, 120, 255)
 
@@ -1553,7 +1633,7 @@ class PreviewCard:
         chrome = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
         cw, ch = vw + 2 * pad, vh + 2 * pad
         chrome.alpha_composite(shadow_sprite(cw, ch, r, blur, 170), (0, int(8 * s)))
-        chrome.alpha_composite(rrect(cw, ch, r, (20, 21, 27, 255), (255, 255, 255, 34), max(1, round(s))), (m, m))
+        chrome.alpha_composite(rrect(cw, ch, r, bgc("card"), fg(34), max(1, round(s))), (m, m))
 
         self.screen = user32.GetDC(None)
         self.mem = gdi32.CreateCompatibleDC(self.screen)
@@ -1722,7 +1802,7 @@ def _resolution_options(cfg):
 def setting_rows(cfg):
     n_screens = max(1, user32.GetSystemMetrics(80))  # SM_CMONITORS
     quick = say_length(int(cfg.get("quick_clip_seconds", 60))).replace("1 minute", "minute")
-    keys, save, video, sound, system = "Shortcuts", "Saving", "Video", "Sound", "System"
+    keys, save, video, sound, look, system = "Shortcuts", "Saving", "Video", "Sound", "Look", "System"
     return [
         SettingRow("menu_hotkey", "Open the Echo menu", "hotkey", "The shortcut that opens this menu.",
                    icon="", group=keys),
@@ -1771,6 +1851,10 @@ def setting_rows(cfg):
                    "How loud your own voice is in clips.",
                    [(0.5, "Quiet"), (1.0, "Normal"), (1.5, "Loud"), (2.0, "Louder")], restart=True,
                    icon="", group=sound),
+        SettingRow("menu_style", "Menu style", "choice",
+                   "How Echo's menu, Settings, notices and tray menu look. Each style sets the "
+                   "background, text, highlight and glow together.",
+                   [(k, t["name"]) for k, t in THEMES.items()], icon="", group=look),
         SettingRow("autostart", "Start Echo with Windows", "toggle", "Echo starts quietly when you sign in.",
                    icon="", group=system),
         SettingRow("check_updates", "Check for updates", "toggle",
@@ -1845,7 +1929,7 @@ class Overlay:
         for y in range(self.H):
             k = min(1.0, y / (self.H * 0.2))
             k = k * k * (3 - 2 * k)
-            col.putpixel((0, y), (5, 6, 10, int(252 * k)))
+            col.putpixel((0, y), (*T["shade"], int(252 * k)))
         return col.resize((self.W, self.H), Image.NEAREST)
 
     def render(self):
@@ -1876,7 +1960,7 @@ class Overlay:
 
     def _title(self, d, x, text, size=30):
         d.text((x, int(112 * self.s)), text, font=ui_font("semibold", size * self.s),
-               fill=(255, 255, 255, 245), anchor="ls")
+               fill=fg(245), anchor="ls")
 
     def _status(self, d, img, y):
         s = self.s
@@ -1914,7 +1998,7 @@ class Overlay:
             dot = int(10 * s)
             img.alpha_composite(rrect(dot, dot, dot / 2, color), (x, y - dot // 2))
             x += dot + int(12 * s)
-        d.text((x, y), text, font=f, fill=(255, 255, 255, 150), anchor="lm")
+        d.text((x, y), text, font=f, fill=fg(150), anchor="lm")
 
     def _hints(self, d, img, y):
         s = self.s
@@ -1932,12 +2016,12 @@ class Overlay:
         kh = int(30 * s)
         for key, label in reversed(hints):
             x -= int(lf.getlength(label))
-            d.text((x, y), label, font=lf, fill=(255, 255, 255, 165), anchor="lm")
+            d.text((x, y), label, font=lf, fill=fg(165), anchor="lm")
             kw = int(kf.getlength(key)) + int(22 * s)
             x -= kw + int(10 * s)
-            img.alpha_composite(rrect(kw, kh, 7 * s, (255, 255, 255, 22), (255, 255, 255, 95),
+            img.alpha_composite(rrect(kw, kh, 7 * s, fg(22), fg(95),
                                       max(1, round(1.2 * s))), (x, y - kh // 2))
-            draw_centered(d, x + kw / 2, y, key, kf, (255, 255, 255, 230))
+            draw_centered(d, x + kw / 2, y, key, kf, fg(230))
             x -= int(34 * s)
 
     # -- the row of buttons and thumbnails ------------------------------------------
@@ -1976,7 +2060,7 @@ class Overlay:
             self._title(d, xs[idx_b[0]] - int(60 * s), self.title)
         if self.mode == "main" and not idx_t:
             d.text((margin, cy), "Your captures will show up here", font=ui_font("regular", 16 * s),
-                   fill=(255, 255, 255, 90), anchor="lm")
+                   fill=fg(90), anchor="lm")
 
         for i, it in enumerate(self.items):
             on = i == self.sel
@@ -2000,25 +2084,25 @@ class Overlay:
             lf = ui_font("semibold", 22 * s)
             half = max(lf.getlength(label), ui_font("regular", 17 * s).getlength(sub or "")) / 2
             cx = min(max(xs[self.sel], margin + half), self.W - margin - half)
-            d.text((cx, cy + int(102 * s)), label, font=lf, fill=WHITE, anchor="ms")
+            d.text((cx, cy + int(102 * s)), label, font=lf, fill=fg(), anchor="ms")
             if sub:
                 d.text((cx, cy + int(132 * s)), sub, font=ui_font("regular", 17 * s),
-                       fill=(255, 255, 255, 150), anchor="ms")
+                       fill=fg(150), anchor="ms")
 
     def _draw_button(self, img, d, it, cx, cy, dia, on):
         s = self.s
         if on:
             g = glow_sprite(dia)
             img.alpha_composite(g, (cx - g.width // 2, cy - g.height // 2))
-            disc = rrect(dia, dia, dia / 2, WHITE)
+            disc = rrect(dia, dia, dia / 2, acc())
         else:
-            disc = rrect(dia, dia, dia / 2, (255, 255, 255, 16 if it.dim else 28),
-                         (255, 255, 255, 34 if it.dim else 52), max(1, round(1.5 * s)))
+            disc = rrect(dia, dia, dia / 2, fg(16 if it.dim else 28),
+                         fg(34 if it.dim else 52), max(1, round(1.5 * s)))
         img.alpha_composite(disc, (cx - dia // 2, cy - dia // 2))
-        fg = it.color or (INK if on else (255, 255, 255, 105 if it.dim else 235))
+        col = it.color or (on_acc() if on else fg(105 if it.dim else 235))
         big = dia / (120 * s)
         font = ui_font("icons", 44 * s * big) if it.glyph else ui_font("semibold", 31 * s * big)
-        draw_centered(d, cx, cy, it.icon, font, fg)
+        draw_centered(d, cx, cy, it.icon, font, col)
 
     def _thumb_card(self, cap, tw, th):
         key = (cap.path, cap.mtime, id(cap.thumb), cap.dur, tw)
@@ -2028,9 +2112,9 @@ class Overlay:
             if cap.thumb is not None:
                 card = ImageOps.fit(cap.thumb, (tw, th), Image.LANCZOS).convert("RGBA")
             else:
-                card = Image.new("RGBA", (tw, th), (34, 36, 44, 255))
+                card = Image.new("RGBA", (tw, th), bgc("tile"))
                 draw_centered(ImageDraw.Draw(card), tw / 2, th / 2, ICON_PLAY if cap.kind == "video" else ICON_CAMERA,
-                              ui_font("icons", 26 * s), (255, 255, 255, 90))
+                              ui_font("icons", 26 * s), fg(90))
             d = ImageDraw.Draw(card, "RGBA")
             f = ui_font("semibold", 12.5 * s)
             text = clock(cap.dur) if cap.kind == "video" and cap.dur else ""
@@ -2057,7 +2141,7 @@ class Overlay:
             g = glow_sprite(h2)
             img.alpha_composite(g.resize((g.width + (w2 - h2), g.height)), (cx - (g.width + w2 - h2) // 2, cy - g.height // 2))
             o = int(4 * s)
-            img.alpha_composite(rrect(w2 + 2 * o, h2 + 2 * o, 16 * s, (0, 0, 0, 0), WHITE, max(2, round(3 * s))),
+            img.alpha_composite(rrect(w2 + 2 * o, h2 + 2 * o, 16 * s, (0, 0, 0, 0), acc(), max(2, round(3 * s))),
                                 (cx - w2 // 2 - o, cy - h2 // 2 - o))
             img.alpha_composite(card.resize((w2, h2), Image.LANCZOS), (cx - w2 // 2, cy - h2 // 2))
         else:
@@ -2242,13 +2326,13 @@ class Overlay:
         if hover:
             g = glow_sprite(d)
             paste_clipped(img, g, (img.width - g.width) // 2, (img.height - g.height) // 2)
-            img.alpha_composite(rrect(d, d, d / 2, WHITE), (m, m))
-            fg = INK
+            img.alpha_composite(rrect(d, d, d / 2, acc()), (m, m))
+            col = on_acc()
         else:
-            img.alpha_composite(rrect(d, d, d / 2, (20, 21, 27, 225), (255, 255, 255, 60), max(1, round(1.5 * s))), (m, m))
-            fg = WHITE
+            img.alpha_composite(rrect(d, d, d / 2, bgc("card", 225), fg(60), max(1, round(1.5 * s))), (m, m))
+            col = fg()
         draw_centered(ImageDraw.Draw(img, "RGBA"), img.width / 2, img.height / 2,
-                      "\uE76B" if step < 0 else "\uE76C", ui_font("icons", 20 * s), fg)
+                      "\uE76B" if step < 0 else "\uE76C", ui_font("icons", 20 * s), col)
         return img, m
 
     def _arrow_hover(self, step):
@@ -2561,7 +2645,7 @@ class Overlay:
             frame.putalpha(rrect(tl_w, th, r, WHITE).getchannel("A"))
             img.alpha_composite(frame, (x0, y0))
         else:
-            img.alpha_composite(rrect(tl_w, th, r, (38, 40, 48, 255)), (x0, y0))
+            img.alpha_composite(rrect(tl_w, th, r, bgc("strip")), (x0, y0))
         f = ui_font("regular", 17 * s)
         fb = ui_font("semibold", 17 * s)
         if self.mode == "trim":
@@ -2571,8 +2655,8 @@ class Overlay:
             if x0 + tl_w > xo:
                 img.alpha_composite(rrect(x0 + tl_w - xo, th, 0, (0, 0, 0, 170)), (xo, y0))
             lw = max(2, round(3 * s))
-            d.rectangle((xi, y0 - lw, xo, y0), fill=WHITE)
-            d.rectangle((xi, y0 + th, xo, y0 + th + lw), fill=WHITE)
+            d.rectangle((xi, y0 - lw, xo, y0), fill=acc())
+            d.rectangle((xi, y0 + th, xo, y0 + th + lw), fill=acc())
             if self.player and not self.still:
                 px = X(self.player.pos)
                 d.rectangle((px - 1, y0, px + 1, y0 + th), fill=(255, 255, 255, 200))
@@ -2582,18 +2666,19 @@ class Overlay:
                 if on:
                     g = glow_sprite(hw * 3)
                     img.alpha_composite(g, (x - g.width // 2, y0 + th // 2 - g.height // 2))
-                img.alpha_composite(rrect(hw, hh, hw / 2, WHITE if on else (200, 202, 210, 255)),
+                img.alpha_composite(rrect(hw, hh, hw / 2, acc() if on else fg(200)),
                                     (x - hw // 2, y0 - int(11 * s)))
-                d.rectangle((x - 1, y0 + th // 2 - int(9 * s), x + 1, y0 + th // 2 + int(9 * s)), fill=INK)
+                d.rectangle((x - 1, y0 + th // 2 - int(9 * s), x + 1, y0 + th // 2 + int(9 * s)),
+                            fill=on_acc() if on else bgc("card"))
             parts = [("Start", tstamp(self.t_in), self.handle == 0), ("End", tstamp(self.t_out), self.handle == 1),
                      ("Length", tstamp(self.t_out - self.t_in), False)]
         text_y = y0 + th + int(54 * s)
         total = sum(fb.getlength(f"{a}  ") + f.getlength(b) for a, b, _ in parts) + int(48 * s) * (len(parts) - 1)
         x = self.W / 2 - total / 2
         for a, b, on in parts:
-            d.text((x, text_y), a + "  ", font=fb, fill=(255, 255, 255, 255 if on else 150), anchor="ls")
+            d.text((x, text_y), a + "  ", font=fb, fill=fg(255 if on else 150), anchor="ls")
             x += fb.getlength(a + "  ")
-            d.text((x, text_y), b, font=f, fill=(255, 255, 255, 255 if on else 150), anchor="ls")
+            d.text((x, text_y), b, font=f, fill=fg(255 if on else 150), anchor="ls")
             x += f.getlength(b) + int(48 * s)
         self.hits = [(x0 - int(20 * s), y0 - int(30 * s), x0 + tl_w + int(20 * s), y0 + th + int(30 * s))]
 
@@ -2685,6 +2770,10 @@ class Overlay:
             self.app.set_autostart(bool(v))
         else:
             self.scfg[row.key] = v
+            if row.key == "menu_style":     # show the new style straight away
+                set_theme(v)
+                self.bg = self._background()
+                self.redraw()
             if row.key == "quality":
                 self.scfg["max_bitrate_mbps"] = next((mb for q, _, mb in QUALITY if q == v), self.scfg["max_bitrate_mbps"])
         self.draw_settings_card()
@@ -2825,7 +2914,7 @@ class Overlay:
 
     def _settings_backdrop(self, W, H):
         """A dark slab whose edges fade out softly, like the menu's fade, with no hard border."""
-        key = (W, H)
+        key = (W, H, T["shade"])
         if getattr(self, "_sbg_key", None) != key:
             import numpy as np
             sw, sh = 120, max(8, int(120 * H / W))
@@ -2835,7 +2924,7 @@ class Overlay:
             a = np.clip((1.0 - r) / 0.07, 0, 1)
             a = a * a * (3 - 2 * a)
             mask = Image.fromarray((a * 253).astype(np.uint8), "L").resize((W, H), Image.BILINEAR)
-            bg = Image.new("RGBA", (W, H), (6, 7, 11, 0))
+            bg = Image.new("RGBA", (W, H), (*T["shade"], 0))
             bg.putalpha(mask)
             self._sbg, self._sbg_key = bg, key
         return self._sbg
@@ -2872,9 +2961,9 @@ class Overlay:
 
         img = self._settings_backdrop(W, H).copy()
         d = ImageDraw.Draw(img, "RGBA")
-        d.text((pad, int(96 * s)), "Settings", font=ui_font("semibold", 34 * s), fill=WHITE, anchor="ls")
+        d.text((pad, int(96 * s)), "Settings", font=ui_font("semibold", 34 * s), fill=fg(), anchor="ls")
         d.text((W - pad, int(96 * s)), f"Echo {APP_VERSION}", font=ui_font("regular", 15 * s),
-               fill=(255, 255, 255, 100), anchor="rs")
+               fill=fg(100), anchor="rs")
 
         # The whole list is drawn once into a tall picture and only re-made when something in it
         # changes; scrolling (mouse wheel) then just shows a different part of it.
@@ -2887,7 +2976,7 @@ class Overlay:
             for kind, v, y in entries:
                 if kind == "group":
                     ld.text((pad, y + int(28 * s)), v.upper(), font=ui_font("semibold", 13 * s),
-                            fill=(255, 255, 255, 115), anchor="ls")
+                            fill=fg(115), anchor="ls")
                 else:
                     self._draw_setting_row(tall, ld, v, y, W, pad, head, on=False)
             self._list_img, self._list_key = tall, lkey
@@ -2923,18 +3012,18 @@ class Overlay:
         if list_h > view_h:  # slim scroll bar so it's clear there is more below / above
             tw_ = max(3, int(4 * s))
             tx_ = W - int(46 * s)
-            img.alpha_composite(rrect(tw_, view_h - int(16 * s), tw_ / 2, (255, 255, 255, 26)),
+            img.alpha_composite(rrect(tw_, view_h - int(16 * s), tw_ / 2, fg(26)),
                                 (tx_, head + int(8 * s)))
             th_ = max(int(40 * s), int((view_h - int(16 * s)) * view_h / list_h))
             ty_ = head + int(8 * s) + int((view_h - int(16 * s) - th_) * self.sscroll / max(1, list_h - view_h))
-            img.alpha_composite(rrect(tw_, th_, tw_ / 2, (255, 255, 255, 150)), (tx_, ty_))
+            img.alpha_composite(rrect(tw_, th_, tw_ / 2, fg(150)), (tx_, ty_))
 
         # Explanation of the selected setting: a readable box, well inside the solid part
         # of the panel, wrapped instead of cut off.
         row = self.rows[self.srow]
         bx, by = pad - int(28 * s), head + view_h + int(22 * s)
         bw, bh = W - 2 * bx, foot - int(22 * s) - int(48 * s)
-        img.alpha_composite(rrect(bw, bh, 18 * s, (255, 255, 255, 16), (255, 255, 255, 34), max(1, round(s))),
+        img.alpha_composite(rrect(bw, bh, 18 * s, fg(16), fg(34), max(1, round(s))),
                             (bx, by))
         hf = ui_font("regular", 16.5 * s)
         line_h = int(25 * s)
@@ -2955,7 +3044,7 @@ class Overlay:
                         + ("Smaller sizes make smaller files that are easier to share."
                            if (w, h) == (sw, sh) else
                            f"Your screen is {resolution_name(sw, sh)}: the picture is shrunk while recording."))
-            lines, color = wrap_text(text, hf, bw - int(56 * s), 3), (255, 255, 255, 235)
+            lines, color = wrap_text(text, hf, bw - int(56 * s), 3), fg(235)
             extra = "Changing this restarts background recording." if row.restart else None
         n = len(lines) + (1 if extra else 0)
         ty = by + (bh - n * line_h) // 2 + line_h // 2
@@ -2964,7 +3053,7 @@ class Overlay:
             ty += line_h
         if extra:
             d.text((bx + int(28 * s), ty), extra, font=ui_font("regular", 14.5 * s),
-                   fill=(255, 255, 255, 130), anchor="lm")
+                   fill=fg(130), anchor="lm")
         self._draw_mic_meter(img, d, row, bx + bw - int(28 * s), by + bh // 2)
 
         x = (self.W - W) // 2
@@ -3019,8 +3108,8 @@ class Overlay:
         if m.level < 0:
             d.text((right, cy), "Can't open this mic", font=lf, fill=AMBER, anchor="rm")
             return
-        d.text((x - int(14 * s), cy), "INPUT", font=lf, fill=(255, 255, 255, 120), anchor="rm")
-        img.alpha_composite(rrect(w, h, h / 2, (255, 255, 255, 30)), (x, cy - h // 2))
+        d.text((x - int(14 * s), cy), "INPUT", font=lf, fill=fg(120), anchor="rm")
+        img.alpha_composite(rrect(w, h, h / 2, fg(30)), (x, cy - h // 2))
         fill = int(w * m.level)
         if fill >= h:
             color = GREEN if m.level < 0.85 else AMBER
@@ -3035,38 +3124,38 @@ class Overlay:
         cy = y + rh // 2
         if on:
             ph = rh - int(4 * s)
-            gk = (ph, x1 - x0)
+            gk = (ph, x1 - x0, T["glow"], T["glow_a"])
             if getattr(self, "_row_glow", (None,))[0] != gk:
                 g = glow_sprite(ph)
                 self._row_glow = (gk, g.resize((x1 - x0 + g.width - ph, g.height)))
             g = self._row_glow[1]
             paste_clipped(layer, g, x0 - (g.width - (x1 - x0)) // 2, cy - g.height // 2)
-            paste_clipped(layer, rrect(x1 - x0, ph, ph / 2, WHITE), x0, cy - ph // 2)
+            paste_clipped(layer, rrect(x1 - x0, ph, ph / 2, acc()), x0, cy - ph // 2)
         dia = int(38 * s)
         icx = pad + dia // 2 - int(6 * s)
-        disc = rrect(dia, dia, dia / 2, INK if on else (255, 255, 255, 24),
-                     None if on else (255, 255, 255, 40), max(1, round(s)))
+        disc = rrect(dia, dia, dia / 2, on_acc() if on else fg(24),
+                     None if on else fg(40), max(1, round(s)))
         paste_clipped(layer, disc, icx - dia // 2, cy - dia // 2)
-        draw_centered(d, icx, cy, row.icon, ui_font("icons", 17 * s), WHITE if on else (255, 255, 255, 225))
-        fg = INK if on else WHITE
-        dim = (14, 15, 20, 150) if on else (255, 255, 255, 140)
-        d.text((icx + dia // 2 + int(20 * s), cy), row.label, font=ui_font("semibold", 18 * s), fill=fg, anchor="lm")
-        self._draw_value(layer, d, row, i, W - pad, cy, on, fg, dim, head)
+        draw_centered(d, icx, cy, row.icon, ui_font("icons", 17 * s), acc() if on else fg(225))
+        col = on_acc() if on else fg()
+        dim = on_acc(150) if on else fg(140)
+        d.text((icx + dia // 2 + int(20 * s), cy), row.label, font=ui_font("semibold", 18 * s), fill=col, anchor="lm")
+        self._draw_value(layer, d, row, i, W - pad, cy, on, col, dim, head)
         self._row_boxes.append((i, x0, head + y, x1, head + y + rh))
 
-    def _draw_value(self, img, d, row, i, right, cy, on, fg, dim, head):
+    def _draw_value(self, img, d, row, i, right, cy, on, col, dim, head):
         s = self.s
         vf = ui_font("regular", 17 * s)
         v = self.value_of(row)
         if self.capturing_key == row.key:
-            d.text((right, cy), "Press the new keys…   Esc cancels", font=vf, fill=fg, anchor="rm")
+            d.text((right, cy), "Press the new keys…   Esc cancels", font=vf, fill=col, anchor="rm")
             return
         if row.kind == "toggle":
             w, h = int(54 * s), int(30 * s)
             if on:
-                track, knob = (INK if v else (14, 15, 20, 55)), (WHITE if v else (14, 15, 20, 170))
+                track, knob = (on_acc() if v else on_acc(55)), (acc() if v else on_acc(170))
             else:
-                track, knob = ((255, 255, 255, 235) if v else (255, 255, 255, 38)), (INK if v else (255, 255, 255, 190))
+                track, knob = (acc(235) if v else fg(38)), (on_acc() if v else fg(190))
             paste_clipped(img, rrect(w, h, h / 2, track), right - w, cy - h // 2)
             k = h - int(8 * s)
             kx = right - w + (w - k - int(4 * s) if v else int(4 * s))
@@ -3081,11 +3170,11 @@ class Overlay:
             cf = ui_font("icons", 12 * s)
             hit = int(22 * s)
             rx = right - int(10 * s)
-            draw_centered(d, rx, cy, "", cf, fg if can_inc else dim)
+            draw_centered(d, rx, cy, "", cf, col if can_inc else dim)
             tx = right - int(34 * s)
-            d.text((tx, cy), text, font=vf, fill=fg, anchor="rm")
+            d.text((tx, cy), text, font=vf, fill=col, anchor="rm")
             lx = tx - vf.getlength(text) - int(24 * s)
-            draw_centered(d, lx, cy, "", cf, fg if can_dec else dim)
+            draw_centered(d, lx, cy, "", cf, col if can_dec else dim)
             self._value_boxes.append(("dec", i, (lx - hit, head + cy - hit, lx + hit, head + cy + hit)))
             self._value_boxes.append(("inc", i, (rx - hit, head + cy - hit, rx + hit, head + cy + hit)))
         elif row.kind == "hotkey":
@@ -3099,20 +3188,20 @@ class Overlay:
                 label = part.capitalize() if len(part) > 1 else part.upper()
                 kw = int(kf.getlength(label)) + int(22 * s)
                 x -= kw
-                fill = (14, 15, 20, 18) if on else (255, 255, 255, 20)
-                line = (14, 15, 20, 110) if on else (255, 255, 255, 90)
+                fill = on_acc(18) if on else fg(20)
+                line = on_acc(110) if on else fg(90)
                 paste_clipped(img, rrect(kw, kh, 8 * s, fill, line, max(1, round(1.2 * s))), x, cy - kh // 2)
-                draw_centered(d, x + kw / 2, cy, label, kf, fg)
+                draw_centered(d, x + kw / 2, cy, label, kf, col)
                 x -= int(8 * s)
         elif row.kind == "link":
             text = "Ko-fi  ↗" if "ko-fi" in str(row.options) else "Open  ↗"
-            d.text((right, cy), text, font=vf, fill=fg, anchor="rm")
+            d.text((right, cy), text, font=vf, fill=col, anchor="rm")
         elif row.kind == "folder":
             maxw = int(470 * s)
             text = str(v)
             while vf.getlength(text) > maxw and len(text) > 8:
                 text = "…" + text[4:]
-            d.text((right, cy), text, font=vf, fill=fg, anchor="rm")
+            d.text((right, cy), text, font=vf, fill=col, anchor="rm")
 
     def _settings_hit(self, e):
         for i, x0, y0, x1, y1 in getattr(self, "_row_boxes", []):
@@ -3413,9 +3502,9 @@ def draw_echo_mark(img, cx, cy, dia, phase, s):
         r = S * (0.13 + 0.33 * p)
         a = int(240 * (1 - p) ** 1.7)
         w = max(1, int(S * 0.034 * (1 - 0.45 * p)))
-        d.ellipse((c - r, c - r, c + r, c + r), outline=(255, 255, 255, a), width=w)
+        d.ellipse((c - r, c - r, c + r, c + r), outline=acc(a), width=w)
     r = S * 0.115
-    d.ellipse((c - r, c - r, c + r, c + r), fill=WHITE)
+    d.ellipse((c - r, c - r, c + r, c + r), fill=acc())
     g = glow_sprite(int(dia * 0.5))
     paste_clipped(img, g, cx - g.width // 2, cy - g.height // 2)
     paste_clipped(img, layer.resize((size, size), Image.LANCZOS), cx - size // 2, cy - size // 2)
@@ -3429,17 +3518,17 @@ def progress_ring(dia, frac, s):
     d = ImageDraw.Draw(ring)
     w = max(ss, int(3.2 * s * ss))
     box = (w // 2, w // 2, S - w // 2 - 1, S - w // 2 - 1)
-    d.ellipse(box, outline=(255, 255, 255, 46), width=w)
+    d.ellipse(box, outline=fg(46), width=w)
     frac = max(0.0, min(1.0, frac))
     if frac > 0:
-        d.arc(box, -90, -90 + 360 * frac, fill=WHITE, width=w)
+        d.arc(box, -90, -90 + 360 * frac, fill=acc(), width=w)
         if frac < 1:     # round ends
             import math
             r, c = (S - w) / 2, S / 2
             for ang in (-90, -90 + 360 * frac):
                 a = math.radians(ang)
                 x, y = c + r * math.cos(a), c + r * math.sin(a)
-                d.ellipse((x - w / 2, y - w / 2, x + w / 2, y + w / 2), fill=WHITE)
+                d.ellipse((x - w / 2, y - w / 2, x + w / 2, y + w / 2), fill=acc())
     return ring.resize((dia, dia), Image.LANCZOS)
 
 
@@ -3458,7 +3547,7 @@ def render_toast(s, title, sub="", icon=None, icon_color=None, busy=False, progr
     m = blur * 3
     img = Image.new("RGBA", (w + 2 * m, h + 2 * m), (0, 0, 0, 0))
     img.alpha_composite(shadow_sprite(w, h, h / 2, blur, 150), (0, int(6 * s)))
-    img.alpha_composite(rrect(w, h, h / 2, (13, 14, 19, 242), (255, 255, 255, 30), max(1, round(s))), (m, m))
+    img.alpha_composite(rrect(w, h, h / 2, bgc("panel", 242), fg(30), max(1, round(s))), (m, m))
     d = ImageDraw.Draw(img, "RGBA")
     cx, cy = m + padl + dia // 2, m + h // 2
     if icon == "echo":
@@ -3469,25 +3558,25 @@ def render_toast(s, title, sub="", icon=None, icon_color=None, busy=False, progr
         g = glow_sprite(dia)
         paste_clipped(img, g, cx - g.width // 2, cy - g.height // 2)
         img.alpha_composite(progress_ring(rd, progress, s), (cx - rd // 2, cy - rd // 2))
-        img.alpha_composite(rrect(dia, dia, dia / 2, WHITE), (cx - dia // 2, cy - dia // 2))
-        fg = icon_color or INK
+        img.alpha_composite(rrect(dia, dia, dia / 2, acc()), (cx - dia // 2, cy - dia // 2))
+        col = icon_color or on_acc()
     elif busy:
-        img.alpha_composite(rrect(dia, dia, dia / 2, (255, 255, 255, 24), (255, 255, 255, 80), max(1, round(1.5 * s))),
+        img.alpha_composite(rrect(dia, dia, dia / 2, fg(24), fg(80), max(1, round(1.5 * s))),
                             (cx - dia // 2, cy - dia // 2))
-        fg = icon_color or WHITE
+        col = icon_color or fg()
     else:
         g = glow_sprite(dia)
         paste_clipped(img, g, cx - g.width // 2, cy - g.height // 2)
-        img.alpha_composite(rrect(dia, dia, dia / 2, WHITE), (cx - dia // 2, cy - dia // 2))
-        fg = icon_color or INK
+        img.alpha_composite(rrect(dia, dia, dia / 2, acc()), (cx - dia // 2, cy - dia // 2))
+        col = icon_color or on_acc()
     if icon != "echo":
-        draw_centered(d, cx, cy, icon or ICON_CAMERA, ui_font("icons", 20 * s), fg)
+        draw_centered(d, cx, cy, icon or ICON_CAMERA, ui_font("icons", 20 * s), col)
     tx = m + padl + dia + gap
     if sub:
-        d.text((tx, cy - int(2 * s)), title, font=tf, fill=WHITE, anchor="ls")
-        d.text((tx, cy + int(7 * s)), sub, font=sf, fill=(255, 255, 255, 160), anchor="lt")
+        d.text((tx, cy - int(2 * s)), title, font=tf, fill=fg(), anchor="ls")
+        d.text((tx, cy + int(7 * s)), sub, font=sf, fill=fg(160), anchor="lt")
     else:
-        d.text((tx, cy), title, font=tf, fill=WHITE, anchor="lm")
+        d.text((tx, cy), title, font=tf, fill=fg(), anchor="lm")
     return img, m
 
 
@@ -3556,7 +3645,9 @@ class Toast:
 
 def render_update_card(s, info, current, hover=None):
     """The update notice, opened up: what's new in the version on offer, then Later / Update now.
-    Returns (image, margin, {"later": box, "update": box}) with boxes in image pixels."""
+    With info["kind"] == "news" it shows what's new in the version you have, with All updates /
+    Close. Returns (image, margin, {"later": box, "update": box}) with boxes in image pixels."""
+    news = info.get("kind") == "news"
     W = int(440 * s)
     pad = int(24 * s)
     tf, sf = ui_font("semibold", 18 * s), ui_font("regular", 14.5 * s)
@@ -3581,48 +3672,51 @@ def render_update_card(s, info, current, hover=None):
     m = blur * 3
     img = Image.new("RGBA", (W + 2 * m, H + 2 * m), (0, 0, 0, 0))
     img.alpha_composite(shadow_sprite(W, H, int(22 * s), blur, 160), (0, int(6 * s)))
-    img.alpha_composite(rrect(W, H, int(22 * s), (13, 14, 19, 246), (255, 255, 255, 30), max(1, round(s))), (m, m))
+    img.alpha_composite(rrect(W, H, int(22 * s), bgc("panel", 246), fg(30), max(1, round(s))), (m, m))
     d = ImageDraw.Draw(img, "RGBA")
     x0, y = m + pad, m + pad
     # heading: the update icon in its glowing circle, the new version and what you have now
     cx, cy = x0 + dia // 2, y + dia // 2
     g = glow_sprite(dia)
     paste_clipped(img, g, cx - g.width // 2, cy - g.height // 2)
-    img.alpha_composite(rrect(dia, dia, dia / 2, WHITE), (cx - dia // 2, cy - dia // 2))
-    draw_centered(d, cx, cy, ICON_UPDATE, ui_font("icons", 18 * s), INK)
+    img.alpha_composite(rrect(dia, dia, dia / 2, acc()), (cx - dia // 2, cy - dia // 2))
+    draw_centered(d, cx, cy, ICON_NEWS if news else ICON_UPDATE, ui_font("icons", 18 * s), on_acc())
     tx = x0 + dia + int(14 * s)
     size = info.get("size")
     sub = f"You have {current}" + (f"  \u00B7  {size / 1e6:.0f} MB download" if size else "")
-    d.text((tx, cy - int(2 * s)), ellipsize(f"Echo {info['version']} is available", tf, W - pad - (tx - m)),
-           font=tf, fill=WHITE, anchor="ls")
-    d.text((tx, cy + int(5 * s)), ellipsize(sub, sf, W - pad - (tx - m)), font=sf, fill=(255, 255, 255, 160), anchor="lt")
+    title = f"Echo {info['version']} is available"
+    if news:
+        title, sub = f"What's new in Echo {info['version']}", "The version you have"
+    d.text((tx, cy - int(2 * s)), ellipsize(title, tf, W - pad - (tx - m)),
+           font=tf, fill=fg(), anchor="ls")
+    d.text((tx, cy + int(5 * s)), ellipsize(sub, sf, W - pad - (tx - m)), font=sf, fill=fg(160), anchor="lt")
     y += head_h + int(20 * s)
-    d.line((x0, y, m + W - pad, y), fill=(255, 255, 255, 26), width=max(1, round(s)))
+    d.line((x0, y, m + W - pad, y), fill=fg(26), width=max(1, round(s)))
     y += int(1 * s) + int(18 * s)
-    d.text((x0, y + int(9 * s)), "WHAT'S NEW", font=hf, fill=(255, 255, 255, 140), anchor="lm")
+    d.text((x0, y + int(9 * s)), "WHAT'S NEW", font=hf, fill=fg(140), anchor="lm")
     y += int(18 * s) + int(10 * s)
     for lines in items:
         more = lines == ["\u2026and more"]
         if not more:
             r = int(3 * s)
             bx, by = x0 + int(4 * s), y + line_h // 2
-            d.ellipse((bx - r, by - r, bx + r, by + r), fill=(255, 255, 255, 200))
+            d.ellipse((bx - r, by - r, bx + r, by + r), fill=fg(200))
         for k, ln in enumerate(lines):
             d.text((x0 + int(18 * s), y + k * line_h + line_h // 2), ln, font=bf,
-                   fill=(255, 255, 255, 140 if more else 225), anchor="lm")
+                   fill=fg(140 if more else 225), anchor="lm")
         y += len(lines) * line_h + gap
     y += int(24 * s) - gap
     # buttons: Later (quiet) and Update now (white, like the menu's selected item)
-    bw_l, bw_u = int(110 * s), int(170 * s)
+    bw_l, bw_u = (int(140 * s), int(120 * s)) if news else (int(110 * s), int(170 * s))
     ux = m + W - pad - bw_u
     lx = ux - int(10 * s) - bw_l
     boxes = {"later": (lx, y, lx + bw_l, y + btn_h), "update": (ux, y, ux + bw_u, y + btn_h)}
     hl = hover == "later"
-    img.alpha_composite(rrect(bw_l, btn_h, btn_h / 2, (255, 255, 255, 34 if hl else 16), (255, 255, 255, 60),
+    img.alpha_composite(rrect(bw_l, btn_h, btn_h / 2, fg(34 if hl else 16), fg(60),
                               max(1, round(s))), (lx, y))
-    draw_centered(d, lx + bw_l / 2, y + btn_h / 2, "Later", btf, (255, 255, 255, 255 if hl else 210))
-    img.alpha_composite(rrect(bw_u, btn_h, btn_h / 2, WHITE if hover == "update" else (236, 237, 242, 255)), (ux, y))
-    draw_centered(d, ux + bw_u / 2, y + btn_h / 2, "Update now", btf, INK)
+    draw_centered(d, lx + bw_l / 2, y + btn_h / 2, "All updates" if news else "Later", btf, fg(255 if hl else 210))
+    img.alpha_composite(rrect(bw_u, btn_h, btn_h / 2, acc() if hover == "update" else acc(232)), (ux, y))
+    draw_centered(d, ux + bw_u / 2, y + btn_h / 2, "Close" if news else "Update now", btf, on_acc())
     return img, m, boxes
 
 
@@ -3670,7 +3764,7 @@ class UpdateCard(Toast):
         blur = max(2, int(10 * s))
         m = blur * 3
         shadow = shadow_sprite(tw, th, int(th / 2), blur, 150)
-        fill, edge, ew = (13, 14, 19, 244), (255, 255, 255, 30), max(1, round(s))
+        fill, edge, ew = bgc("panel", 244), fg(30), max(1, round(s))
         start, DUR = time.perf_counter(), 0.18
 
         def frame():
@@ -3720,7 +3814,15 @@ class UpdateCard(Toast):
         if self.as_toast:
             return Toast._click(self, e)
         what = self._at(e)
-        if what == "update":
+        if self.info.get("kind") == "news":
+            if what == "later" and RELEASES_PAGE:
+                try:
+                    os.startfile(RELEASES_PAGE)
+                except OSError:
+                    log.exception("could not open the releases page")
+            if what in ("later", "update"):
+                self.dismiss()
+        elif what == "update":
             self.mgr.app.install_update(card=self)
         elif what == "later":
             self.dismiss()
@@ -3748,13 +3850,13 @@ class RecPill:
         m = self.m = blur * 3
         img = Image.new("RGBA", (w + 2 * m, h + 2 * m), (0, 0, 0, 0))
         img.alpha_composite(shadow_sprite(w, h, h / 2, blur, 130), (0, int(4 * s)))
-        img.alpha_composite(rrect(w, h, h / 2, (13, 14, 19, 242), (255, 255, 255, 30), max(1, round(s))), (m, m))
+        img.alpha_composite(rrect(w, h, h / 2, bgc("panel", 242), fg(30), max(1, round(s))), (m, m))
         dot = int(12 * s)
         dx, dy = m + int(20 * s), m + (h - dot) // 2
         g = glow_sprite(dot)
         paste_clipped(img, g, dx + dot // 2 - g.width // 2, dy + dot // 2 - g.height // 2)
         img.alpha_composite(rrect(dot, dot, dot / 2, RED), (dx, dy))
-        ImageDraw.Draw(img, "RGBA").text((m + int(42 * s), m + h / 2), text, font=f, fill=WHITE, anchor="lm")
+        ImageDraw.Draw(img, "RGBA").text((m + int(42 * s), m + h / 2), text, font=f, fill=fg(), anchor="lm")
         self.height = h
         sw = self.mgr.app.root.winfo_screenwidth()
         x, y = sw - int(28 * s) - w - m, int(28 * s) - m
@@ -3786,6 +3888,16 @@ class Toasts:
                 return t
             if getattr(t, "on_click", None) == self.app.open_update_card:
                 t.dismiss()
+        t = UpdateCard(self, info)
+        self.items.append(t)
+        self.layout()
+        return t
+
+    def show_news(self, info):
+        """The "What's new" card for the version you have (one at a time)."""
+        for t in list(self.items):
+            if isinstance(t, UpdateCard) and t.info.get("kind") == "news" and not t.closing:
+                return t
         t = UpdateCard(self, info)
         self.items.append(t)
         self.layout()
@@ -3825,6 +3937,7 @@ class Toasts:
 
 
 ICON_UPDATE = "\uE896"
+ICON_NEWS = "\uE946"      # an "i" in a circle
 
 
 class TrayMenu:
@@ -3838,6 +3951,7 @@ class TrayMenu:
                       (ICON_FOLDER, "Open captures folder", "", app.tray_open_folder),
                       (ICON_GEAR, "Settings", "", app.tray_open_settings),
                       ("\uE895", "Check for updates", "", app.tray_check_updates),
+                      (ICON_NEWS, "What's new", "", app.tray_whats_new),
                       ("\uEB51", "Support Echo on Ko-fi", "", app.tray_support),
                       ("\uE7E8", "Quit Echo", "", app.quit)]
         if app.update_info:     # a newer version is already known: offer it instead of checking again
@@ -3894,21 +4008,21 @@ class TrayMenu:
         s, m = self.s, self.m
         img = Image.new("RGBA", (self.W + 2 * m, self.H + 2 * m), (0, 0, 0, 0))
         img.alpha_composite(shadow_sprite(self.W, self.H, 14 * s, m // 3, 160), (0, int(5 * s)))
-        img.alpha_composite(rrect(self.W, self.H, 14 * s, (13, 14, 19, 246), (255, 255, 255, 30), max(1, round(s))), (m, m))
+        img.alpha_composite(rrect(self.W, self.H, 14 * s, bgc("panel", 246), fg(30), max(1, round(s))), (m, m))
         d = ImageDraw.Draw(img, "RGBA")
         # header: the Echo mark, name and what Echo is doing right now
         ic = int(26 * s)
         hx, hy = m + int(13 * s), m + int(15 * s)
         img.alpha_composite(echo_icon(ic), (hx, hy))
         tx = hx + ic + int(10 * s)
-        d.text((tx, hy), "Echo", font=ui_font("semibold", 13.5 * s), fill=WHITE, anchor="lt")
+        d.text((tx, hy), "Echo", font=ui_font("semibold", 13.5 * s), fill=fg(), anchor="lt")
         color, text = self._status()
         dot = int(6 * s)
         sf = ui_font("regular", 11 * s)
         img.alpha_composite(rrect(dot, dot, dot / 2, color), (tx, hy + int(21 * s)))
         d.text((tx + dot + int(6 * s), hy + int(18 * s)), ellipsize(text, sf, self.W - (tx - m) - int(12 * s) - dot),
-               font=sf, fill=(255, 255, 255, 150), anchor="lt")
-        d.rectangle((m + int(12 * s), m + self.head, m + self.W - int(12 * s), m + self.head), fill=(255, 255, 255, 26))
+               font=sf, fill=fg(150), anchor="lt")
+        d.rectangle((m + int(12 * s), m + self.head, m + self.W - int(12 * s), m + self.head), fill=fg(26))
         # items
         self.rows = []
         y = m + self.head + self.pad + int(2 * s)
@@ -3916,17 +4030,17 @@ class TrayMenu:
             on = i == self.sel
             x0, x1 = m + self.pad, m + self.W - self.pad
             if on:
-                img.alpha_composite(rrect(x1 - x0, self.row_h - int(4 * s), 9 * s, WHITE), (x0, y + int(2 * s)))
-            fg = INK if on else WHITE
+                img.alpha_composite(rrect(x1 - x0, self.row_h - int(4 * s), 9 * s, acc()), (x0, y + int(2 * s)))
+            col = on_acc() if on else fg()
             cy = y + self.row_h // 2
             danger = label.startswith("Quit")
             draw_centered(d, x0 + int(18 * s), cy, glyph, ui_font("icons", 12 * s),
-                          (RED if danger and not on else fg))
+                          (RED if danger and not on else col))
             lf = ui_font("regular", 12.5 * s)
-            d.text((x0 + int(36 * s), cy), ellipsize(label, lf, x1 - x0 - int(48 * s)), font=lf, fill=fg, anchor="lm")
+            d.text((x0 + int(36 * s), cy), ellipsize(label, lf, x1 - x0 - int(48 * s)), font=lf, fill=col, anchor="lm")
             if hint:
                 d.text((x1 - int(10 * s), cy), hint, font=ui_font("regular", 10.5 * s),
-                       fill=(14, 15, 20, 150) if on else (255, 255, 255, 110), anchor="rm")
+                       fill=on_acc(150) if on else fg(110), anchor="rm")
             self.rows.append((y - m, y - m + self.row_h))
             y += self.row_h
         return img
@@ -3992,6 +4106,7 @@ class TrayMenu:
 class App:
     def __init__(self):
         self.cfg = load_config()
+        set_theme(self.cfg.get("menu_style", "classic"))
         self.q = queue.Queue()
         self.root = tk.Tk()
         self.root.withdraw()
@@ -4555,6 +4670,42 @@ class App:
                       icon="", ms=4000)
         threading.Thread(target=work, daemon=True, name="update-check-now").start()
 
+    def tray_whats_new(self):
+        """Show what changed in the version you have (read from its release page, then kept)."""
+        if getattr(self, "_news_busy", False):
+            return
+        self._news_busy = True
+        t = None
+
+        def work():
+            try:
+                changes = fetch_whats_new()
+            except Exception as e:
+                log.info("couldn't read what's new: %s", e)
+                self.post(lambda: done(None))
+                return
+            self.post(lambda: done(changes))
+
+        def done(changes):
+            self._news_busy = False
+            if t is not None:
+                t.dismiss()
+            if changes is None:
+                self.toasts.show("Couldn't load what's new", "Click to see it on the Echo page instead.",
+                                 icon=ICON_ERROR, icon_color=RED, ms=5000,
+                                 on_click=lambda: RELEASES_PAGE and os.startfile(RELEASES_PAGE))
+            else:
+                self.toasts.show_news({"kind": "news", "version": APP_VERSION, "changes": changes})
+
+        try:     # kept from last time: no waiting, no internet needed
+            cached = json.loads(NEWS_CACHE.read_text(encoding="utf-8"))
+            if cached.get("version") == APP_VERSION and cached.get("changes"):
+                return done(cached["changes"])
+        except (OSError, ValueError, AttributeError):
+            pass
+        t = self.toasts.show("Loading what's new…", f"Echo {APP_VERSION}", icon=ICON_NEWS, busy=True, ms=0)
+        threading.Thread(target=work, daemon=True, name="whats-new").start()
+
     def tray_support(self):
         try:
             os.startfile(SUPPORT_URL)
@@ -4597,6 +4748,7 @@ class App:
 
     def reload(self):
         self.cfg = load_config()
+        set_theme(self.cfg.get("menu_style", "classic"))
         if self.recorder.rec_start:
             self.toasts.show("Stop your recording first", "Settings can't change mid-recording.",
                              icon=ICON_ERROR, icon_color=RED, ms=4000)
