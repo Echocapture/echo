@@ -43,7 +43,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V40"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V41"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -1831,6 +1831,7 @@ class Overlay:
         self._debounce = None
         self._fid = -1
         self.still = False
+        self.trim_paused = False
         self.enter_main(redraw=False)
         self.win.draw(self.render(), 0, self.y0 + self.drop, 0)
         self.win.sync()
@@ -1920,7 +1921,8 @@ class Overlay:
         x = self.W - int(60 * s)
         hints = {
             "main": [("← →", "Move"), ("Enter", "Select"), ("Esc", "Close")],
-            "trim": [("← →", "1 second"), ("Shift", "Fine"), ("↑ ↓", "Start / End"),
+            "trim": [("Space", "Play" if self.trim_paused else "Pause"), ("← →", "1 second"),
+                     ("Shift", "Fine"), ("↑ ↓", "Start / End"),
                      ("Enter", "Save as new clip"), ("Esc", "Cancel")],
             "settings": [("↑ ↓", "Move"), ("← →", "Change"), ("Enter", "Edit"), ("Esc", "Done")],
             "viewer": [("Space", "Pause"), ("↑ ↓", "Newer / Older"), ("← →", "Move"),
@@ -2154,6 +2156,7 @@ class Overlay:
             ct.bind("<MouseWheel>", self._card_wheel)
             self.card.fade(255, 180)
         self.still = False
+        self._clear_card_overlay()   # a photo never gets the video controls; trim's pause is gone
         if cap.kind == "video":
             self.start_player()
         else:
@@ -2257,12 +2260,12 @@ class Overlay:
         if self.mode == "viewer":
             self.flip(step)
 
-    def start_player(self, a=0.0, b=None, start=None):
+    def start_player(self, a=0.0, b=None, start=None, hold=False):
         if self.player is None:
             self.player = media.VideoPlayer(self.app.ffmpeg, self.cap.path, (self.card.vw, self.card.vh))
             self.player.volume = float(self.app.cfg.get("preview_volume", 0.8))
             self.ctl_until = time.monotonic() + 2.5  # show the controls briefly when a clip opens
-        self.player.play(a, b, start)
+        self.player.play(a, b, start, hold=hold)
         if self._tick_id is None:
             self._tick()
 
@@ -2378,6 +2381,8 @@ class Overlay:
 
     def _card_click(self, e):
         self.top.after(15, self._refocus)
+        if self.mode == "trim":
+            return self.toggle_trim_pause()   # click the video while trimming: pause / play
         if self.mode != "viewer" or not self.player:
             return
         self.ctl_until = time.monotonic() + 2.5
@@ -2408,6 +2413,13 @@ class Overlay:
         if self._tick_id:
             self.top.after_cancel(self._tick_id)
             self._tick_id = None
+        self._clear_card_overlay()   # no play bar left behind (e.g. over the next photo)
+
+    def _clear_card_overlay(self):
+        self._ctl_key = None
+        self.trim_paused = False
+        if self.card is not None:
+            self.card.set_overlay(None)
 
     def leave_viewer(self):
         path = self.cap.path if self.cap else None
@@ -2485,6 +2497,7 @@ class Overlay:
         self.t_in, self.t_out, self.handle = 0.0, self.cap.dur, 0
         self._load_strip()
         self.still = False
+        self._clear_card_overlay()
         self.start_player(self.t_in, self.t_out)
         self.redraw()
 
@@ -2494,10 +2507,46 @@ class Overlay:
 
         def go():
             self._debounce = None
-            start = self.t_in if self.handle == 0 else max(self.t_in, self.t_out - 2.0)
-            self.start_player(self.t_in, self.t_out, start)
+            if self.mode != "trim" or self.card is None:
+                return
+            if self.trim_paused:   # paused: show the exact frame at the handle being moved
+                start = self.t_in if self.handle == 0 else max(self.t_in, self.t_out - 0.1)
+                self.start_player(self.t_in, self.t_out, start, hold=True)
+            else:
+                start = self.t_in if self.handle == 0 else max(self.t_in, self.t_out - 2.0)
+                self.start_player(self.t_in, self.t_out, start)
 
         self._debounce = self.top.after(150, go)
+
+    def toggle_trim_pause(self):
+        """Click the video (or Space) while trimming: pause with a big play button, or play on."""
+        if self.mode != "trim" or self.card is None or self.player is None:
+            return
+        if not self.trim_paused:
+            self.trim_paused = True
+            self.player.paused = True
+            self.card.set_overlay(self._render_big_play())
+        else:
+            self.trim_paused = False
+            self.card.set_overlay(None)
+            pos = self.player.pos
+            if not (self.t_in <= pos < self.t_out - 0.2):
+                pos = self.t_in
+            self.start_player(self.t_in, self.t_out, pos)   # carries on from here, with sound
+        self.card.refresh()
+        self.redraw()
+
+    def _render_big_play(self):
+        s, card = self.s, self.card
+        d = int(96 * s)
+        m = int(24 * s)
+        img = Image.new("RGBA", (d + 2 * m, d + 2 * m), (0, 0, 0, 0))
+        img.alpha_composite(shadow_sprite(d, d, d / 2, m // 3, 140), (0, 0))
+        img.alpha_composite(rrect(d, d, d / 2, (20, 21, 27, 200), (255, 255, 255, 90), max(1, round(1.5 * s))), (m, m))
+        draw_centered(ImageDraw.Draw(img, "RGBA"), img.width / 2 + int(3 * s), img.height / 2,
+                      ICON_PLAY, ui_font("icons", 38 * s), WHITE)
+        ox, oy = (card.vw - img.width) // 2, (card.vh - img.height) // 2
+        return (premul_bgra(img), ox, oy)
 
     def draw_timeline(self, img, d):
         s = self.s
@@ -3160,6 +3209,8 @@ class Overlay:
         if name == "space":
             if self.mode == "viewer" and self.player:
                 return self.toggle_pause()
+            if self.mode == "trim":
+                return self.toggle_trim_pause()   # Space pauses here; only Enter saves
             name = "enter"
         getattr(self, f"key_{self.mode}" if self.mode in ("trim", "settings") else "key_row")(name)
 

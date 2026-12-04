@@ -291,15 +291,19 @@ class VideoPlayer:
         self.pos = 0.0
         self.a, self.b = 0.0, None
         self.paused = False
+        self._hold = False
         self._gen = 0
         self._proc = None
         self._aproc = None
         self.volume = 0.8      # 0..1, read live by the sound thread
         self.sound = True
 
-    def play(self, a=0.0, b=None, start=None):
+    def play(self, a=0.0, b=None, start=None, hold=False):
+        """Play from `start` (default `a`), looping between a and b. hold=True shows just the
+        frame at `start` and stays paused there, silently (resume with play())."""
         self.a, self.b = a, b
         self.paused = False
+        self._hold = hold
         self._gen += 1
         self._kill()
         threading.Thread(target=self._run, args=(self._gen, a if start is None else start),
@@ -421,7 +425,8 @@ class VideoPlayer:
                 return
             self._proc = p
             go = threading.Event()  # sound starts together with the first picture
-            if self.sound:
+            hold, self._hold = getattr(self, "_hold", False), False
+            if self.sound and not hold:
                 threading.Thread(target=self._audio, daemon=True, name="preview-sound",
                                  args=(gen, t, None if self.b is None else self.b - t, go)).start()
             start, n = time.perf_counter(), 0
@@ -447,6 +452,9 @@ class VideoPlayer:
                 self.frame, self.pos = buf, t + n / self.fps
                 self.frame_id += 1
                 n += 1
+                if hold:            # show this one frame, then wait paused
+                    hold = False
+                    self.paused = True
             try:
                 p.kill()
                 p.stdout.close()

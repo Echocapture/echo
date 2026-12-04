@@ -1,4 +1,4 @@
-ECHO BETA V40
+ECHO BETA V41
 =============
 
 Echo quietly keeps the last 15 minutes of your screen and sound in the
@@ -45,6 +45,8 @@ with sound. Underneath you get:
   - Trim ............ drag the start and end handles (or use the arrow keys,
                       Shift for fine steps, Up/Down to switch handle), then
                       Enter. Saves a shorter copy; your original is kept.
+                      Click the video (or press Space) to pause; while
+                      paused, moving a handle shows that exact frame.
   - Delete .......... asks first, then moves it to the Recycle Bin.
   - Show in folder
 

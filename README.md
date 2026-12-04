@@ -75,7 +75,7 @@ Free and open source · Windows 10 & 11 (64-bit) · [What's new](https://github.
 | **Enter** | Select |
 | **Esc** | Back / close |
 
-In the trim screen: **← →** moves 1 second, **Shift** + arrows for fine steps, **↑ ↓** switches between start and end.
+In the trim screen: **← →** moves 1 second, **Shift** + arrows for fine steps, **↑ ↓** switches between start and end. Click the video or press **Space** to pause; while paused, moving the start or end shows that exact frame.
 
 ## Performance
 
