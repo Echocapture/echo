@@ -23,11 +23,11 @@ Free and open source · Windows 10 & 11 (64-bit) · [What's new](https://github.
 - **Screenshots** of the moment you pressed the keys, even in games where normal screenshots come out black.
 - **Recordings** you start and stop yourself.
 - **Game sound and voice chat** in every clip. Your own mic only if you turn it on.
-- **Trim** clips right in the menu. Your original is kept.
+- **Trim** clips right in the menu. Save the trim as a new clip, or replace the original.
 - **A folder for each game**, named after the game.
 - **Only while gaming** (optional): Echo captures only while a game is in front, and stays out of the way the rest of the time.
 - **Light on your PC.** Uses your graphics card's video encoder (NVIDIA, AMD or Intel), so games barely slow down.
-- **Updates itself, when you say so.** Click the update notice to see what's new, then **Update now**. You can also right-click the tray icon → **Check for updates**.
+- **Updates itself, when you say so.** Click the update notice to see what's new, then **Update now**. You can also right-click the tray icon → **Check for updates**, or use Settings → System.
 
 ## A quick tour
 
@@ -41,15 +41,17 @@ Free and open source · Windows 10 & 11 (64-bit) · [What's new](https://github.
 
 ![Previewing a clip](images/3-preview.png)
 
-**Trim.** Move the start and end, watch the part you picked, and press Enter to save it as a new clip. The original stays as it is.
+**Trim.** Move the start and end, watch the part you picked, and press Enter. Then choose **Save as new clip** (the original stays as it is) or **Replace original** (the original goes to the Recycle Bin, so you can still get it back).
 
 ![Trimming a clip](images/4-trim.png)
 
-**Settings.** Shortcuts, save folder, video quality, resolution, frame rate, sound, microphone and more.
+![Save as new clip or replace the original](images/4b-trim-save.png)
+
+**Settings.** Tabs down the left (Shortcuts, Saving, Video, Sound, Look, System) keep everything a click away: shortcuts, save folder, video quality, resolution, frame rate, sound, microphone and more. Press **Tab** to go to the next tab.
 
 ![Settings](images/5-settings.png)
 
-**Menu styles.** Pick a look in Settings → Look → Menu style: Classic, Midnight, Neon, Sunset, Forest or Light. Each one styles the menu, Settings, notices and tray menu together, and the menu changes as you pick.
+**Menu styles.** Pick a look in Settings → **Look** → Menu style: Classic, Midnight, Neon, Sunset, Forest or Light. Each one styles the menu, Settings, notices and tray menu together, and the menu changes as you pick.
 
 ![The six menu styles](images/8-menu-styles.png)
 
@@ -79,7 +81,7 @@ Free and open source · Windows 10 & 11 (64-bit) · [What's new](https://github.
 | **Enter** | Select |
 | **Esc** | Back / close |
 
-In the trim screen: **← →** moves 1 second, **Shift** + arrows for fine steps, **↑ ↓** switches between start and end. Click the video or press **Space** to pause; while paused, moving the start or end shows that exact frame.
+In the trim screen: **← →** moves 1 second, **↑ ↓** switches between start and end. Click the video or press **Space** to pause; while paused, moving the start or end shows that exact frame.
 
 ## Performance
 

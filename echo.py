@@ -43,7 +43,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V42"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V43"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -229,6 +229,98 @@ def set_owner(hwnd, owner):
 def raise_above(hwnd):
     """Bring a window to the very front of the always-on-top windows without activating it."""
     user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+
+
+class SystemHotkeys:
+    """Shortcuts registered with Windows itself (RegisterHotKey). Unlike a keyboard hook they
+    keep working while a game keeps the PC busy (Windows quietly removes a hook that answers
+    slowly) and while the game in front runs as administrator."""
+    MODS = {"ctrl": 2, "left ctrl": 2, "right ctrl": 2, "control": 2, "alt": 1, "left alt": 1,
+            "right alt": 1, "shift": 4, "left shift": 4, "right shift": 4,
+            "windows": 8, "left windows": 8, "right windows": 8}
+    NAMED = {"space": 0x20, "enter": 0x0D, "tab": 0x09, "backspace": 0x08, "insert": 0x2D,
+             "delete": 0x2E, "home": 0x24, "end": 0x23, "page up": 0x21, "page down": 0x22,
+             "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27, "print screen": 0x2C,
+             "pause": 0x13, "scroll lock": 0x91}
+
+    def __init__(self):
+        self._thread = self._tid = None
+
+    @classmethod
+    def parse(cls, hk):
+        """'ctrl+alt+c' -> (modifier flags, virtual key), or None if Windows can't take it."""
+        parts = [p.strip() for p in str(hk).lower().split("+")]
+        mods = 0x4000                                   # MOD_NOREPEAT: holding the keys fires once
+        for p_ in parts[:-1]:
+            if p_ not in cls.MODS:
+                return None
+            mods |= cls.MODS[p_]
+        k = parts[-1]
+        if k in cls.MODS or not k:
+            return None
+        vk = cls.NAMED.get(k)
+        m = re.fullmatch(r"f(\d{1,2})", k)
+        if m and 1 <= int(m.group(1)) <= 24:
+            vk = 0x6F + int(m.group(1))
+        elif vk is None and len(k) == 1:
+            r = user32.VkKeyScanW(k)
+            if r == -1 or (r >> 8) & 0xFF:              # not on this keyboard, or needs Shift itself
+                return None
+            vk = r & 0xFF
+        return (mods, vk) if vk else None
+
+    def start(self, wanted):
+        """Register [(keys, fn), ...] (dropping the ones from before); returns the keys that
+        Windows refused (unknown here, or already taken by another app)."""
+        self.stop()
+        ready, failed, done = threading.Event(), [], []
+
+        def run():
+            self._tid = kernel32.GetCurrentThreadId()
+            ids = {}
+            for n, (hk, fn) in enumerate(wanted, 1):
+                try:
+                    spec = self.parse(hk)
+                    ok = bool(spec) and bool(user32.RegisterHotKey(None, n, spec[0], spec[1]))
+                except Exception:
+                    log.exception("couldn't register shortcut %r", hk)
+                    ok = False
+                if ok:
+                    ids[n] = fn
+                    done.append(hk)
+                else:
+                    failed.append(hk)
+            ready.set()
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == 0x0312 and msg.wParam in ids:      # WM_HOTKEY
+                    try:
+                        ids[msg.wParam]()
+                    except Exception:
+                        log.exception("shortcut failed")
+            for n in ids:
+                user32.UnregisterHotKey(None, n)
+
+        self._thread = threading.Thread(target=run, daemon=True, name="hotkeys")
+        self._thread.start()
+        ready.wait(3)
+        # anything not confirmed registered (even if the thread never got that far) is refused
+        return [hk for hk, _ in wanted if hk not in done]
+
+    def stop(self):
+        if self._thread is not None and self._tid:
+            user32.PostThreadMessageW(self._tid, 0x0012, 0, 0)     # WM_QUIT
+            self._thread.join(2)
+        self._thread = self._tid = None
+
+
+user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.GetMessageW.restype = wintypes.BOOL
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+user32.VkKeyScanW.restype = ctypes.c_short
 
 
 def force_foreground(hwnd):
@@ -577,6 +669,43 @@ def load_config():
             log.exception("bad config.json, using defaults")
     else:
         CONFIG_PATH.write_text(json.dumps(DEFAULTS, indent=2), encoding="utf-8")
+    return clean_config(cfg)
+
+
+ENCODERS = ("auto", "nvenc", "amf_direct", "amf", "qsv_direct", "qsv", "cpu", "gdi")
+
+
+def clean_config(cfg):
+    """A setting of the wrong kind (config.json edited by hand, damaged, or from another version)
+    goes back to its default, one by one, so a single bad value can't stop Echo from starting."""
+    def ok(k, v):
+        d = DEFAULTS[k]
+        if type(d) is bool:
+            return type(v) is bool
+        if type(d) in (int, float):
+            if type(v) not in (int, float) or v != v or v < 0:      # (v != v: not a number)
+                return False
+            return k not in ("buffer_minutes", "fps", "quick_clip_seconds", "max_bitrate_mbps") or v > 0
+        if type(d) is str:
+            return isinstance(v, str)
+        if k == "clip_lengths_seconds":
+            return (isinstance(v, list) and v and
+                    all(type(x) in (int, float) and not isinstance(x, bool) and x > 0 for x in v))
+        return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+    for k, d in DEFAULTS.items():
+        v = cfg.get(k)
+        if not ok(k, v):
+            log.warning("setting %s = %r isn't valid, using %r", k, v, d)
+            cfg[k] = list(d) if isinstance(d, list) else d
+        elif type(d) is int and type(v) is float:
+            cfg[k] = int(v)
+    if cfg["capture_mode"] not in ("always", "games"):
+        cfg["capture_mode"] = DEFAULTS["capture_mode"]
+    if cfg["encoder"] not in ENCODERS:
+        cfg["encoder"] = DEFAULTS["encoder"]
+    if not cfg["ffmpeg"]:
+        cfg["ffmpeg"] = DEFAULTS["ffmpeg"]
     return cfg
 
 
@@ -732,8 +861,8 @@ def fetch_whats_new(version=None, timeout=10):
     version = version or APP_VERSION
     try:
         cached = json.loads(NEWS_CACHE.read_text(encoding="utf-8"))
-        if cached.get("version") == version and cached.get("changes"):
-            return cached["changes"]
+        if cached.get("version") == version and cached.get("changes") and isinstance(cached["changes"], list):
+            return [str(c) for c in cached["changes"]]
     except (OSError, ValueError, AttributeError):
         pass
     if not UPDATE_REPO:
@@ -1381,6 +1510,13 @@ def _cached(key, make):
     return _sprites[key]
 
 
+def tinted(rgb, alpha, mask):
+    """A picture of one colour, shaped by `mask` (an "L" image), at most `alpha` opaque."""
+    im = Image.new("RGBA", mask.size, (*rgb[:3], 0))
+    im.putalpha(mask if alpha >= 255 else mask.point(lambda v: v * alpha // 255))
+    return im
+
+
 def rrect(w, h, r, fill, outline=None, width=1):
     """Anti-aliased rounded rectangle (drawn 4x larger, then scaled down)."""
     def make():
@@ -1563,6 +1699,7 @@ class Press:
 
 
 ICON_GEAR, ICON_TRIM = "", ""
+ICON_SAVE, ICON_REPLACE = "\uE74E", "\uE8AB"
 ICON_DELETE, ICON_CLOSE = "", ""
 AMBER = (255, 190, 90, 255)
 WAITING = (150, 152, 165, 255)
@@ -1857,9 +1994,15 @@ def setting_rows(cfg):
                    [(k, t["name"]) for k, t in THEMES.items()], icon="", group=look),
         SettingRow("autostart", "Start Echo with Windows", "toggle", "Echo starts quietly when you sign in.",
                    icon="", group=system),
-        SettingRow("check_updates", "Check for updates", "toggle",
+        SettingRow("check_updates", "Check for updates daily", "toggle",
                    "Once a day Echo checks for a newer version and shows a notice. Click it to see what's new and update; "
                    "your settings and captures are kept.", icon="\uE895", group=system),
+        SettingRow("update_now", "Check for updates", "button",
+                   "Look for a newer Echo now. If there is one, you'll see what's new and can update.",
+                   ("Check now", "tray_check_updates"), icon="\uE896", group=system),
+        SettingRow("whats_new", "What's new", "button",
+                   f"What changed in your version, Echo {APP_VERSION}.",
+                   ("Show", "tray_whats_new"), icon="\uE946", group=system),
     ]
 
 
@@ -1867,7 +2010,7 @@ def setting_rows(cfg):
 # The Create menu
 # ----------------------------------------------------------------------------
 class Overlay:
-    MODES_WITH_ROW = ("main", "clips", "viewer", "confirm")
+    MODES_WITH_ROW = ("main", "clips", "viewer", "confirm", "trimsave")
 
     def __init__(self, app, press):
         self.app, self.press = app, press
@@ -1888,11 +2031,12 @@ class Overlay:
 
         keys = {"<Left>": "left", "<Right>": "right", "<a>": "left", "<d>": "right",
                 "<Up>": "up", "<Down>": "down", "<w>": "up", "<s>": "down",
-                "<Shift-Left>": "fleft", "<Shift-Right>": "fright", "<Tab>": "tab",
+                "<Tab>": "tab", "<Shift-Tab>": "btab",
+                "<Prior>": "btab", "<Next>": "tab",
                 "<Return>": "enter", "<space>": "space", "<KP_Enter>": "enter",
                 "<Escape>": "back", "<BackSpace>": "back", "<Delete>": "delete"}
         for seq, name in keys.items():
-            top.bind(seq, lambda e, n=name: self.key(n))
+            top.bind(seq, lambda e, n=name: self.key(n) or ("break" if n in ("tab", "btab") else None))
         for n in range(1, 10):
             top.bind(str(n), lambda e, i=n - 1: self.key(f"num{i}"))
         top.bind("<Motion>", self._mouse_move)
@@ -2006,9 +2150,9 @@ class Overlay:
         hints = {
             "main": [("← →", "Move"), ("Enter", "Select"), ("Esc", "Close")],
             "trim": [("Space", "Play" if self.trim_paused else "Pause"), ("← →", "1 second"),
-                     ("Shift", "Fine"), ("↑ ↓", "Start / End"),
-                     ("Enter", "Save as new clip"), ("Esc", "Cancel")],
-            "settings": [("↑ ↓", "Move"), ("← →", "Change"), ("Enter", "Edit"), ("Esc", "Done")],
+                     ("↑ ↓", "Start / End"), ("Enter", "Save"), ("Esc", "Cancel")],
+            "settings": [("Tab", "Next tab"), ("↑ ↓", "Move"), ("← →", "Change"), ("Enter", "Edit"),
+                         ("Esc", "Done")],
             "viewer": [("Space", "Pause"), ("↑ ↓", "Newer / Older"), ("← →", "Move"),
                        ("Enter", "Select"), ("Esc", "Back")],
         }.get(self.mode, [("← →", "Move"), ("Enter", "Select"), ("Esc", "Back")])
@@ -2535,6 +2679,8 @@ class Overlay:
                 try:
                     media.recycle(cap.path)
                     break
+                except media.RecycleCancelled:
+                    return                 # no Recycle Bin on that drive and you said No: it stays
                 except Exception as e:
                     err = e
                     time.sleep(0.25)
@@ -2695,7 +2841,25 @@ class Overlay:
             self._restart_trim_playback()
         self.redraw()
 
-    def save_trim(self):
+    def enter_trim_save(self):
+        """Enter in Trim: keep the original and save a new clip, or replace the original."""
+        if self.t_out - self.t_in < 0.5:
+            return
+        self.mode, self.title = "trimsave", "Save the trimmed clip"
+        self.items = [Item(ICON_SAVE, "Save as new clip", lambda: self.save_trim(replace=False),
+                           sub="Your original is kept"),
+                      Item(ICON_REPLACE, "Replace original", lambda: self.save_trim(replace=True),
+                           sub="The original goes to the Recycle Bin"),
+                      Item(ICON_BACK, "Back", self.back_to_trim, sub="Keep trimming")]
+        self.sel = 0
+        self.redraw()
+
+    def back_to_trim(self):
+        """Back from the save choice to Trim, with the start and end where they were."""
+        self.mode, self.title = "trim", "Trim"
+        self.redraw()
+
+    def save_trim(self, replace=False):
         cap, a, b = self.cap, self.t_in, self.t_out
         if b - a < 0.5:
             return
@@ -2708,28 +2872,74 @@ class Overlay:
                 n += 1
             _names_taken.add(out)
         app = self.app
-        toast = app.toasts.show("Saving trimmed clip…", clock(b - a), icon=ICON_TRIM, busy=True, ms=0)
+        toast = app.toasts.show("Replacing the original…" if replace else "Saving trimmed clip…", clock(b - a),
+                                icon=ICON_TRIM, busy=True, ms=0)
 
         def work():
             try:
+                # always written as a new file first: the original is only touched once it's safe
                 media.trim(app.ffmpeg, cap.path, a, b, out, app.recorder.encoder or "cpu", app.cfg["quality"])
-                thumb = media.frame_at(app.ffmpeg, out, max(0.0, b - a - 0.5))
-                app.gallery.prime(out, thumb, b - a)
-                app.post(lambda: toast.set("Trimmed clip saved", clock(b - a), icon=ICON_TRIM,
-                                           on_click=app._reveal(out)))
             except Exception as e:
                 app.post(toast.dismiss)
                 app._error("Couldn't trim the clip", e)
+                return
+            final, title, sub, failed = out, "Trimmed clip saved", clock(b - a), False
+            if replace:
+                final, problem = self._replace_with(cap, out)
+                if problem:
+                    failed = True
+                    title, sub = "Saved as a new clip instead", f"Couldn't replace the original: {problem}"[:120]
+                else:
+                    title, sub = "Original replaced", f"{clock(b - a)}  \u00B7  the old one is in the Recycle Bin"
+            thumb = media.frame_at(app.ffmpeg, final, max(0.0, b - a - 0.5))
+            app.gallery.prime(final, thumb, b - a)
+            app.post(lambda: toast.set(title, sub, icon=ICON_TRIM, on_click=app._reveal(final),
+                                       **({"icon_color": RED, "ms": 7000} if failed else {})))
 
         threading.Thread(target=work, daemon=True).start()
-        self.leave_viewer()
+        self.leave_viewer()      # also lets go of the original (the preview had it open)
+
+    def _replace_with(self, cap, new):
+        """Put the trimmed `new` file in place of the capture: the original goes to the Recycle Bin,
+        and the new one takes its name and date. Returns (path now, problem or None)."""
+        src = cap.path
+        try:
+            mtime = src.stat().st_mtime
+        except OSError:
+            mtime = None
+        err = None
+        for attempt in range(20):       # the preview may still hold the file for a moment
+            try:
+                media.recycle(src)
+                err = None
+                break
+            except media.RecycleCancelled:
+                return new, "you chose to keep it"      # asked once: never ask again
+            except Exception as e:
+                err = e
+                time.sleep(0.25)
+        if err is not None:
+            log.warning("couldn't recycle %s for replace: %s", src, err)
+            return new, "it's in use or can't be moved to the Recycle Bin"
+        self.app.gallery.refresh(cap)
+        target = src.with_suffix(".mp4")
+        if target.exists():                  # (an .mkv original next to an .mp4 of the same name)
+            return new, None
+        try:
+            os.replace(new, target)
+            if mtime:
+                os.utime(target, (time.time(), mtime))   # keeps its place among your captures
+            return target, None
+        except OSError as e:
+            log.warning("couldn't rename the trimmed clip: %s", e)
+            return new, None
 
     # settings -------------------------------------------------------------------
     def enter_settings(self):
         self.mode, self.title = "settings", "Settings"
         self.scfg = dict(self.app.cfg, **self.app.pending_cfg)   # incl. changes waiting for a recording
         self.rows = setting_rows(self.scfg)
-        self.srow, self.sscroll, self.snote = 0, 0, None
+        self.srow, self.snote, self._tab_hover = 0, None, None
         refresh_mic_names(lambda changed: changed and self.app.post(self._mics_listed))
         self._svalues = {}
         self._list_key = None
@@ -2738,6 +2948,7 @@ class Overlay:
         self.scard.top.bind("<Button-1>", self._settings_click)
         self.scard.top.bind("<Motion>", self._settings_hover)
         self.scard.top.bind("<MouseWheel>", self._settings_wheel)
+        self.scard.top.bind("<Leave>", self._settings_leave)
         self.draw_settings_card(first=True)
         self.redraw()
 
@@ -2770,10 +2981,12 @@ class Overlay:
             self.app.set_autostart(bool(v))
         else:
             self.scfg[row.key] = v
-            if row.key == "menu_style":     # show the new style straight away
+            if row.key == "menu_style":     # show the new style straight away, everywhere at once
                 set_theme(v)
                 self.bg = self._background()
-                self.redraw()
+                self._draw_settings_card_now()
+                self._redraw_now()
+                return
             if row.key == "quality":
                 self.scfg["max_bitrate_mbps"] = next((mb for q, _, mb in QUALITY if q == v), self.scfg["max_bitrate_mbps"])
         self.draw_settings_card()
@@ -2805,6 +3018,8 @@ class Overlay:
             self.capture_hotkey(row)
         elif row.kind == "link":
             self.open_link(row.options)
+        elif row.kind == "button":
+            getattr(self.app, row.options[1])()      # its notice shows at the top right
 
     def open_link(self, url):
         """Open a web page; the menu closes so the browser comes to the front (no taskbar flash)."""
@@ -2867,7 +3082,8 @@ class Overlay:
         self.top.after(int(secs * 1000) + 50, self.draw_settings_card)
 
     def _hotkey_captured(self, row, hk):
-        self.top.after(300, lambda: setattr(self.app, "hotkeys_paused", False))
+        # (the app's own timer: the menu may have closed meanwhile, and then all shortcuts stayed off)
+        self.app.root.after(300, lambda: setattr(self.app, "hotkeys_paused", False))
         self.capturing_key = None
         if self.closing:
             return
@@ -2896,42 +3112,45 @@ class Overlay:
         self.draw_settings_card()
 
     # -- look ------------------------------------------------------------------
-    ROW_H, GROUP_H, GROUP_GAP = 56, 36, 12
+    ROW_H = 60
+    TAB_ICONS = {"Shortcuts": "\uE765", "Saving": "\uE8B7", "Video": "\uE714", "Sound": "\uE767",
+                 "Look": "\uE790", "System": "\uE713"}
 
-    def _settings_layout(self):
-        s = self.s
-        entries, y, last = [], 0, None
-        for i, row in enumerate(self.rows):
-            if row.group != last:
-                if last is not None:
-                    y += int(self.GROUP_GAP * s)
-                entries.append(("group", row.group, y))
-                y += int(self.GROUP_H * s)
-                last = row.group
-            entries.append(("row", i, y))
-            y += int(self.ROW_H * s)
-        return entries, y
+    def _tabs(self):
+        """[(name, [row indexes]), ...]: one tab per group of settings, in order."""
+        out = []
+        for i, r in enumerate(self.rows):
+            if not out or out[-1][0] != r.group:
+                out.append((r.group, []))
+            out[-1][1].append(i)
+        return out
 
-    def _settings_backdrop(self, W, H):
-        """A dark slab whose edges fade out softly, like the menu's fade, with no hard border."""
-        key = (W, H, T["shade"])
-        if getattr(self, "_sbg_key", None) != key:
-            import numpy as np
-            sw, sh = 120, max(8, int(120 * H / W))
-            yy, xx = np.mgrid[0:sh, 0:sw]
-            nx, ny = (xx + 0.5) / sw * 2 - 1, (yy + 0.5) / sh * 2 - 1
-            r = (np.abs(nx) ** 8 + np.abs(ny) ** 8) ** (1 / 8)
-            a = np.clip((1.0 - r) / 0.07, 0, 1)
-            a = a * a * (3 - 2 * a)
-            mask = Image.fromarray((a * 253).astype(np.uint8), "L").resize((W, H), Image.BILINEAR)
-            bg = Image.new("RGBA", (W, H), (*T["shade"], 0))
-            bg.putalpha(mask)
-            self._sbg, self._sbg_key = bg, key
-        return self._sbg
+    def _tab_of(self, i):
+        return next(t for t, (_, idx) in enumerate(self._tabs()) if i in idx)
+
+    def go_tab(self, t):
+        """Show tab `t` (wraps around), with its first setting selected."""
+        tabs = self._tabs()
+        self.srow = tabs[t % len(tabs)][1][0]
+        self.draw_settings_card()
+
+    def _panel_masks(self, W, H, r, bw):
+        """The panel's rounded shape and its border as masks: made once per size, then only
+        coloured in, so changing the menu style redraws Settings instantly."""
+        key = (W, H, r, bw)
+        if getattr(self, "_masks_key", None) != key:
+            ss = 3
+            masks = []
+            for kw in ({"fill": 255}, {"outline": 255, "width": int(bw * ss)}):
+                big = Image.new("L", (W * ss, H * ss), 0)
+                ImageDraw.Draw(big).rounded_rectangle((0, 0, W * ss - 1, H * ss - 1), radius=int(r * ss), **kw)
+                masks.append(big.resize((W, H), Image.LANCZOS))
+            self._masks, self._masks_key = masks, key
+        return self._masks
 
     def draw_settings_card(self, first=False):
-        """Ask for the Settings panel to be redrawn. Many requests in a burst (a spinning
-        mouse wheel, a held arrow key) become one redraw once Echo has caught up."""
+        """Ask for the Settings panel to be redrawn. Many requests in a burst (a held arrow key)
+        become one redraw once Echo has caught up."""
         if first:
             return self._draw_settings_card_now(first=True)
         if not getattr(self, "_card_pending", None):
@@ -2942,89 +3161,74 @@ class Overlay:
         if not self.scard or not self.scard.alive:
             return
         s = self.s
-        W, pad = int(1180 * s), int(96 * s)
-        head, foot = int(138 * s), int(196 * s)
+        tabs = self._tabs()
+        cur = self._tab_of(self.srow)
+        W, side = int(1026 * s), int(250 * s)            # the panel, and its tab column on the left
+        left, pad = side + int(60 * s), int(58 * s)      # where the settings start / end
         row_h = int(self.ROW_H * s)
-        entries, list_h = self._settings_layout()
-        bottom = self.sh - int(66 * s)  # just above the key hints
-        avail = bottom - int(20 * s)
-        view_h = max(row_h * 3, min(list_h, avail - head - foot))
-        H = head + view_h + foot
-        sel_y = next(y for k, v, y in entries if k == "row" and v == self.srow)
-        if not getattr(self, "_follow_sel", True):
-            pass  # the mouse wheel moved the list: don't jump back to the selection
-        elif sel_y - int(self.GROUP_H * s) < self.sscroll:
-            self.sscroll = sel_y - int(self.GROUP_H * s)
-        elif sel_y + row_h + int(30 * s) > self.sscroll + view_h:  # keep it clear of the bottom fade
-            self.sscroll = sel_y + row_h + int(30 * s) - view_h
-        self.sscroll = max(0, min(self.sscroll, list_h - view_h))
+        head = int(112 * s)
+        list_h = max(len(ix) for _, ix in tabs) * row_h  # the same size on every tab
+        help_y = head + list_h + int(18 * s)
+        help_h = int(104 * s)
+        H = help_y + help_h + int(34 * s)
+        bw = max(1, round(1.5 * s))
+        r = 26 * s
 
-        img = self._settings_backdrop(W, H).copy()
+        # a solid rounded panel (no outline); the tab column is a shade lighter
+        shape, _ = self._panel_masks(W, H, r, bw)
+        img = tinted(T["shade"], 250, shape)
+        img.alpha_composite(tinted(T["fg"], 9, shape.crop((0, 0, side, H))))
+        img.alpha_composite(Image.new("RGBA", (bw, H - 2 * int(r)), fg(34)), (side, int(r)))
         d = ImageDraw.Draw(img, "RGBA")
-        d.text((pad, int(96 * s)), "Settings", font=ui_font("semibold", 34 * s), fill=fg(), anchor="ls")
-        d.text((W - pad, int(96 * s)), f"Echo {APP_VERSION}", font=ui_font("regular", 15 * s),
-               fill=fg(100), anchor="rs")
 
-        # The whole list is drawn once into a tall picture and only re-made when something in it
-        # changes; scrolling (mouse wheel) then just shows a different part of it.
-        lkey = (self.capturing_key, W, list_h, tuple(repr(self.value_of(r)) for r in self.rows),
-                tuple((r.key, r.label, len(r.options or ())) for r in self.rows))
-        if getattr(self, "_list_key", None) != lkey:
-            tall = Image.new("RGBA", (W, list_h), (0, 0, 0, 0))
-            ld = ImageDraw.Draw(tall, "RGBA")
-            self._row_boxes, self._value_boxes = [], []
-            for kind, v, y in entries:
-                if kind == "group":
-                    ld.text((pad, y + int(28 * s)), v.upper(), font=ui_font("semibold", 13 * s),
-                            fill=fg(115), anchor="ls")
-                else:
-                    self._draw_setting_row(tall, ld, v, y, W, pad, head, on=False)
-            self._list_img, self._list_key = tall, lkey
-            self._all_boxes = (self._row_boxes, self._value_boxes)
-        layer = self._list_img.crop((0, self.sscroll, W, self.sscroll + view_h))
-        # the selected row goes on top: moving up and down then redraws one row, not the list
+        # left: title, the tabs, the version
+        tx = int(26 * s)
+        d.text((tx + int(10 * s), int(70 * s)), "Settings", font=ui_font("semibold", 30 * s), fill=fg(), anchor="ls")
+        tf, icf = ui_font("semibold", 17 * s), ui_font("icons", 17 * s)
+        tab_h, gap = int(50 * s), int(6 * s)
+        ty = int(100 * s)
+        self._tab_boxes = []
+        for t, (name, _) in enumerate(tabs):
+            on = t == cur
+            hov = getattr(self, "_tab_hover", None) == t and not on
+            w = side - 2 * tx
+            if on:
+                img.alpha_composite(rrect(w, tab_h, tab_h / 2, acc()), (tx, ty))
+            elif hov:
+                img.alpha_composite(rrect(w, tab_h, tab_h / 2, fg(20)), (tx, ty))
+            cy = ty + tab_h // 2
+            draw_centered(d, tx + int(30 * s), cy, self.TAB_ICONS.get(name, ""), icf,
+                          on_acc() if on else fg(220 if hov else 150))
+            d.text((tx + int(56 * s), cy), name, font=tf, fill=on_acc() if on else fg(235 if hov else 185),
+                   anchor="lm")
+            self._tab_boxes.append((t, tx, ty, tx + w, ty + tab_h))
+            ty += tab_h + gap
+        d.text((tx + int(10 * s), H - int(30 * s)), f"Echo {APP_VERSION}", font=ui_font("regular", 14 * s),
+               fill=fg(95), anchor="ls")
+
+        # right: the tab's name, its settings, and what the selected one does
+        d.text((left - int(6 * s), int(70 * s)), tabs[cur][0], font=ui_font("semibold", 24 * s),
+               fill=fg(235), anchor="ls")
         self._row_boxes, self._value_boxes = [], []
-        self._draw_setting_row(layer, ImageDraw.Draw(layer, "RGBA"), self.srow, sel_y - self.sscroll,
-                               W, pad, head, on=True)
-        # click/hover areas: only rows that can be seen, moved by the scroll position
-        top, bot, sc = head, head + view_h, self.sscroll
-        rows_all, vals_all = self._all_boxes
-        self._row_boxes = [(j, x0, y0 - sc, x1, y1 - sc) for j, x0, y0, x1, y1 in rows_all
-                           if y1 - sc > top and y0 - sc < bot]
-        self._value_boxes = [(k, j, (a, b - sc, c, d_ - sc)) for k, j, (a, b, c, d_) in vals_all
-                             if d_ - sc > top and b - sc < bot]
-        # soften the top and bottom of the scrolling list
-        if list_h > view_h:
-            fkey = (W, view_h, self.sscroll > 0, self.sscroll < list_h - view_h)
-            if getattr(self, "_fade_key", None) != fkey:
-                fade = int(24 * s)
-                mask = Image.new("L", (1, view_h), 255)
-                for i in range(fade):
-                    k = int(255 * i / fade)
-                    if fkey[2]:
-                        mask.putpixel((0, i), k)
-                    if fkey[3]:
-                        mask.putpixel((0, view_h - 1 - i), k)
-                self._fade_mask, self._fade_key = mask.resize((W, view_h)), fkey
-            layer.putalpha(ImageChops.multiply(layer.getchannel("A"), self._fade_mask))
-        img.alpha_composite(layer, (0, head))
-        self._list_geom = (head, view_h, list_h, row_h)
-        if list_h > view_h:  # slim scroll bar so it's clear there is more below / above
-            tw_ = max(3, int(4 * s))
-            tx_ = W - int(46 * s)
-            img.alpha_composite(rrect(tw_, view_h - int(16 * s), tw_ / 2, fg(26)),
-                                (tx_, head + int(8 * s)))
-            th_ = max(int(40 * s), int((view_h - int(16 * s)) * view_h / list_h))
-            ty_ = head + int(8 * s) + int((view_h - int(16 * s) - th_) * self.sscroll / max(1, list_h - view_h))
-            img.alpha_composite(rrect(tw_, th_, tw_ / 2, fg(150)), (tx_, ty_))
-
-        # Explanation of the selected setting: a readable box, well inside the solid part
-        # of the panel, wrapped instead of cut off.
+        for k, i in enumerate(tabs[cur][1]):
+            self._draw_setting_row(img, d, i, head + k * row_h, W, pad, 0, on=i == self.srow, left=left)
         row = self.rows[self.srow]
-        bx, by = pad - int(28 * s), head + view_h + int(22 * s)
-        bw, bh = W - 2 * bx, foot - int(22 * s) - int(48 * s)
-        img.alpha_composite(rrect(bw, bh, 18 * s, fg(16), fg(34), max(1, round(s))),
-                            (bx, by))
+        bx = left - int(28 * s)
+        bwid = W - pad + int(28 * s) - bx
+        img.alpha_composite(rrect(bwid, help_h, 18 * s, fg(14), fg(30), max(1, round(s))), (bx, help_y))
+        self._draw_settings_help(img, d, row, bx, help_y, bwid, help_h)
+
+        # in the middle of the screen, always clear of the key hints at the bottom
+        x = (self.W - W) // 2
+        y = max(int(12 * s), min((self.sh - H) // 2, self.sh - int(84 * s) - H))
+        if first:
+            self.scard.draw(img, x, y + int(24 * s), 0)
+            self.scard.animate((x, y, 255), 220)
+        else:
+            self.scard.draw(img, x, y)
+
+    def _draw_settings_help(self, img, d, row, bx, by, bw, bh):
+        s = self.s
         hf = ui_font("regular", 16.5 * s)
         line_h = int(25 * s)
         note = getattr(self, "snote", None)
@@ -3044,7 +3248,8 @@ class Overlay:
                         + ("Smaller sizes make smaller files that are easier to share."
                            if (w, h) == (sw, sh) else
                            f"Your screen is {resolution_name(sw, sh)}: the picture is shrunk while recording."))
-            lines, color = wrap_text(text, hf, bw - int(56 * s), 3), fg(235)
+            meter = row.key in self.MIC_ROWS
+            lines, color = wrap_text(text, hf, bw - int(56 * s) - (int(260 * s) if meter else 0), 3), fg(235)
             extra = "Changing this restarts background recording." if row.restart else None
         n = len(lines) + (1 if extra else 0)
         ty = by + (bh - n * line_h) // 2 + line_h // 2
@@ -3052,17 +3257,8 @@ class Overlay:
             d.text((bx + int(28 * s), ty), line, font=hf, fill=color, anchor="lm")
             ty += line_h
         if extra:
-            d.text((bx + int(28 * s), ty), extra, font=ui_font("regular", 14.5 * s),
-                   fill=fg(130), anchor="lm")
+            d.text((bx + int(28 * s), ty), extra, font=ui_font("regular", 14.5 * s), fill=fg(130), anchor="lm")
         self._draw_mic_meter(img, d, row, bx + bw - int(28 * s), by + bh // 2)
-
-        x = (self.W - W) // 2
-        y = max(int(12 * s), (bottom - H) // 2)
-        if first:
-            self.scard.draw(img, x, y + int(24 * s), 0)
-            self.scard.animate((x, y, 255), 220)
-        else:
-            self.scard.draw(img, x, y)
 
     def _quality_help(self):
         """e.g. "Records in 4K (3840×2160) at 60 fps. Highest: the most detail, biggest
@@ -3115,12 +3311,13 @@ class Overlay:
             color = GREEN if m.level < 0.85 else AMBER
             img.alpha_composite(rrect(fill, h, h / 2, color), (x, cy - h // 2))
 
-    def _draw_setting_row(self, layer, d, i, y, W, pad, head, on=None):
+    def _draw_setting_row(self, layer, d, i, y, W, pad, head, on=None, left=None):
         s = self.s
         row = self.rows[i]
         on = i == self.srow if on is None else on
         rh = int(self.ROW_H * s)
-        x0, x1 = pad - int(28 * s), W - pad + int(28 * s)
+        left = pad if left is None else left
+        x0, x1 = left - int(28 * s), W - pad + int(28 * s)
         cy = y + rh // 2
         if on:
             ph = rh - int(4 * s)
@@ -3132,7 +3329,7 @@ class Overlay:
             paste_clipped(layer, g, x0 - (g.width - (x1 - x0)) // 2, cy - g.height // 2)
             paste_clipped(layer, rrect(x1 - x0, ph, ph / 2, acc()), x0, cy - ph // 2)
         dia = int(38 * s)
-        icx = pad + dia // 2 - int(6 * s)
+        icx = left + dia // 2 - int(6 * s)
         disc = rrect(dia, dia, dia / 2, on_acc() if on else fg(24),
                      None if on else fg(40), max(1, round(s)))
         paste_clipped(layer, disc, icx - dia // 2, cy - dia // 2)
@@ -3193,11 +3390,18 @@ class Overlay:
                 paste_clipped(img, rrect(kw, kh, 8 * s, fill, line, max(1, round(1.2 * s))), x, cy - kh // 2)
                 draw_centered(d, x + kw / 2, cy, label, kf, col)
                 x -= int(8 * s)
+        elif row.kind == "button":
+            bf = ui_font("semibold", 15 * s)
+            bh = int(34 * s)
+            bw_ = int(bf.getlength(row.options[0])) + int(36 * s)
+            paste_clipped(img, rrect(bw_, bh, bh / 2, on_acc(22) if on else fg(16), on_acc(120) if on else fg(70),
+                                     max(1, round(1.2 * s))), right - bw_, cy - bh // 2)
+            draw_centered(d, right - bw_ / 2, cy, row.options[0], bf, col)
         elif row.kind == "link":
             text = "Ko-fi  ↗" if "ko-fi" in str(row.options) else "Open  ↗"
             d.text((right, cy), text, font=vf, fill=col, anchor="rm")
         elif row.kind == "folder":
-            maxw = int(470 * s)
+            maxw = int(380 * s)
             text = str(v)
             while vf.getlength(text) > maxw and len(text) > 8:
                 text = "…" + text[4:]
@@ -3210,18 +3414,27 @@ class Overlay:
         return None
 
     def _settings_wheel(self, e):
-        geom = getattr(self, "_list_geom", None)
-        if self.mode != "settings" or not geom:
+        if self.mode != "settings" or self.capturing_key:
             return
-        head, view_h, list_h, row_h = geom
-        step = -int(e.delta / 120 * row_h * 1.5)
-        new = max(0, min(list_h - view_h, self.sscroll + step))
-        if new != self.sscroll:
-            self.sscroll = new
-            self._follow_sel = False
+        self.srow = max(0, min(len(self.rows) - 1, self.srow + (1 if e.delta < 0 else -1)))
+        self.draw_settings_card()
+
+    def _tab_hit(self, e):
+        for t, x0, y0, x1, y1 in getattr(self, "_tab_boxes", []):
+            if x0 <= e.x <= x1 and y0 <= e.y <= y1:
+                return t
+        return None
+
+    def _settings_leave(self, e):
+        if getattr(self, "_tab_hover", None) is not None:
+            self._tab_hover = None
             self.draw_settings_card()
 
     def _settings_hover(self, e):
+        t = self._tab_hit(e)
+        if t != getattr(self, "_tab_hover", None):
+            self._tab_hover = t
+            self.draw_settings_card()
         i = self._settings_hit(e)
         if i is not None and i != self.srow and not self.capturing_key:
             self.srow = i
@@ -3240,6 +3453,9 @@ class Overlay:
         log.info("settings click at %s,%s", e.x, e.y)
         if self.capturing_key:
             return
+        t = self._tab_hit(e)
+        if t is not None:
+            return self.go_tab(t)
         for kind, i, (x0, y0, x1, y1) in getattr(self, "_value_boxes", []):
             if x0 <= e.x <= x1 and y0 <= e.y <= y1:
                 self.srow = i
@@ -3249,7 +3465,7 @@ class Overlay:
         if i is None:
             return
         self.srow = i
-        if self.rows[i].kind in ("folder", "hotkey", "link"):
+        if self.rows[i].kind in ("folder", "hotkey", "link", "button"):
             self.activate_setting()
         elif self.rows[i].kind == "toggle":
             self.change(1)
@@ -3316,25 +3532,27 @@ class Overlay:
             self.activate(int(name[3:]))
         elif name == "back":
             {"main": self.close, "clips": lambda: self.enter_main(select="clips"),
-             "viewer": self.leave_viewer, "confirm": lambda: self.enter_viewer(self.cap)}[self.mode]()
+             "viewer": self.leave_viewer, "confirm": lambda: self.enter_viewer(self.cap),
+             "trimsave": self.back_to_trim}[self.mode]()
 
     def key_trim(self, name):
-        if name in ("left", "right", "fleft", "fright"):
-            self.nudge({"left": -1.0, "right": 1.0, "fleft": -0.1, "fright": 0.1}[name])
+        if name in ("left", "right"):
+            self.nudge(-1.0 if name == "left" else 1.0)
         elif name in ("up", "down", "tab"):
             self.handle = 1 - self.handle
             self._restart_trim_playback()
             self.redraw()
         elif name == "enter":
-            self.save_trim()
+            self.enter_trim_save()
         elif name == "back":
             self.enter_viewer(self.cap)
 
     def key_settings(self, name):
         if name in ("up", "down"):
             self.srow = max(0, min(len(self.rows) - 1, self.srow + (-1 if name == "up" else 1)))
-            self._follow_sel = True
             self.draw_settings_card()
+        elif name in ("tab", "btab"):
+            self.go_tab(self._tab_of(self.srow) + (1 if name == "tab" else -1))
         elif name in ("left", "right"):
             self.change(-1 if name == "left" else 1)
         elif name == "enter":
@@ -3448,6 +3666,9 @@ class Overlay:
             return
         if self.mode == "settings":
             self.leave_settings()
+        if self.capturing_key:            # was recording new keys for a shortcut: stop listening
+            self.capturing_key = None
+            self.app.hotkeys_paused = False
         self.closing = True
         self.app.overlay = None
         self.stop_player()
@@ -3908,7 +4129,22 @@ class Toasts:
             self.items.remove(t)
             self.layout()
 
+    def _keep_on_top(self):
+        """Borderless games are always-on-top windows too, and jump in front whenever they're
+        clicked or come back: while notices show, keep putting them back in front."""
+        self._on_top_id = None
+        wins = [t.win for t in self.items if not t.closing and t.win.alive]
+        if self.rec and self.rec.win.alive:
+            wins.append(self.rec.win)
+        if not wins:
+            return
+        for w in wins:
+            raise_above(w.hwnd)
+        self._on_top_id = self.app.root.after(250, self._keep_on_top)
+
     def layout(self):
+        if not getattr(self, "_on_top_id", None):
+            self._keep_on_top()
         s = self.app.scale
         sw = self.app.root.winfo_screenwidth()
         y = int(28 * s)
@@ -4344,9 +4580,14 @@ class App:
         wanted = [("menu_hotkey", self._hotkey_menu),
                   ("screenshot_hotkey", lambda: self._spawn(lambda p: self.post(self.save_screenshot, p))),
                   ("quick_clip_hotkey", lambda: self._spawn(lambda p: self.post(self.save_clip, p, sec)))]
-        for key, fn in wanted:
-            hk = self.cfg.get(key)
-            if not hk:
+        if getattr(self, "_syshk", None) is None:
+            self._syshk = SystemHotkeys()
+        plan = [(key, self.cfg.get(key), fn) for key, fn in wanted if self.cfg.get(key)]
+        refused = set(self._syshk.start([(hk, fn) for _, hk, fn in plan]))
+        if refused:
+            log.info("Windows didn't take %s: using the keyboard hook for those", sorted(refused))
+        for key, hk, fn in plan:
+            if hk not in refused:
                 continue
             try:
                 self._hotkeys.append(keyboard.add_hotkey(hk, fn))
@@ -4699,8 +4940,8 @@ class App:
 
         try:     # kept from last time: no waiting, no internet needed
             cached = json.loads(NEWS_CACHE.read_text(encoding="utf-8"))
-            if cached.get("version") == APP_VERSION and cached.get("changes"):
-                return done(cached["changes"])
+            if cached.get("version") == APP_VERSION and cached.get("changes") and isinstance(cached["changes"], list):
+                return done([str(c) for c in cached["changes"]])
         except (OSError, ValueError, AttributeError):
             pass
         t = self.toasts.show("Loading what's new…", f"Echo {APP_VERSION}", icon=ICON_NEWS, busy=True, ms=0)
@@ -4899,6 +5140,13 @@ class App:
     def _run_installer(self, t, path):
         """Close Echo, then let the installer replace it (silently) and start the new Echo."""
         log.info("installing update from %s", path)
+        ov = self.overlay
+        if ov is not None and not ov.closing and ov.mode == "settings":
+            try:      # Settings is open (Update can be started from there): keep what you changed
+                if any(ov.scfg.get(k) != self.cfg.get(k) for k in DEFAULTS):
+                    save_config(ov.scfg)
+            except Exception:
+                log.exception("couldn't save Settings before updating")
         self.recorder.stop()
         try:
             self.tray.stop()

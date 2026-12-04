@@ -2,7 +2,7 @@
 ; Build: ISCC.exe /DSrcDir=<folder with Echo.exe, _internal and ffmpeg.exe> /DOutDir=<output folder> Echo.iss
 
 #define AppName "Echo"
-#define AppVersion "Beta V42"
+#define AppVersion "Beta V43"
 #ifndef SrcDir
   #error Pass /DSrcDir=<folder with Echo.exe>
 #endif

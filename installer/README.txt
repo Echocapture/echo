@@ -1,4 +1,4 @@
-ECHO BETA V42
+ECHO BETA V43
 =============
 
 Echo quietly keeps the last 15 minutes of your screen and sound in the
@@ -42,9 +42,11 @@ folders and their game folders. Pick it and
 it opens big in the middle of the screen
 with sound. Underneath you get:
 
-  - Trim ............ drag the start and end handles (or use the arrow keys,
-                      Shift for fine steps, Up/Down to switch handle), then
-                      Enter. Saves a shorter copy; your original is kept.
+  - Trim ............ drag the start and end handles (or use the arrow keys:
+                      1 second at a time; Up/Down to switch handle), then
+                      Enter and choose "Save as new clip"
+                      (your original is kept) or "Replace original" (the
+                      original goes to the Recycle Bin).
                       Click the video (or press Space) to pause; while
                       paused, moving a handle shows that exact frame.
   - Delete .......... asks first, then moves it to the Recycle Bin.
@@ -70,7 +72,9 @@ Let friends know if you share clips with their voices.
 
 SETTINGS (the gear)
 -------------------
-Up/Down (or the mouse wheel) moves through the list, Left/Right changes a
+Settings has tabs down the left: Shortcuts, Saving, Video, Sound, Look and
+System. Click a tab, or press Tab (Shift+Tab goes back). Up/Down (or the mouse
+wheel) moves through the settings and on to the next tab, Left/Right changes a
 value, Enter edits it. You can set:
 the menu shortcut, instant clip and screenshot shortcuts, the folder where
 videos and screenshots are saved, how far back Echo keeps (5 minutes to 1 hour), video
@@ -93,9 +97,11 @@ GOOD TO KNOW
   corner (after "Echo is capturing"). Click it to see what's new, then click
   "Update now": Echo downloads the update, installs it and starts again by
   itself in a few seconds. Your settings and captures are kept. Missed the
-  notice? Right-click the tray icon > "Check for updates". Echo also checks
+  notice? Right-click the tray icon > "Check for updates", or use the "Check
+  now" button in Settings > System. Echo also checks
   once a day; turn that off in Settings > System. To see what changed in the
-  version you have, right-click the tray icon > "What's new".
+  version you have, right-click the tray icon > "What's new" (or Settings >
+  System > What's new).
 - Menu style: Settings > Look > "Menu style" changes how the menu, Settings,
   notices and tray menu look: Classic, Midnight, Neon, Sunset, Forest or Light.
   The menu changes as you pick, so you can try them all.

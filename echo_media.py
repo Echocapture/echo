@@ -125,11 +125,17 @@ class _SHFILEOPSTRUCTW(ctypes.Structure):
 RECYCLE_FLAGS = 0x40 | 0x10 | 0x4 | 0x400 | 0x4000
 
 
+class RecycleCancelled(RuntimeError):
+    """The drive has no Recycle Bin, Windows asked to delete for good, and the answer was No."""
+
+
 def recycle(path):
     """Move a file to the Recycle Bin (it can be restored from there)."""
     op = _SHFILEOPSTRUCTW(None, 3, str(path) + "\0", None, RECYCLE_FLAGS, False, None, None)
     res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
-    if res != 0 or op.fAnyOperationsAborted or Path(path).exists():
+    if op.fAnyOperationsAborted:
+        raise RecycleCancelled("Kept: you chose not to delete it for good.")
+    if res != 0 or Path(path).exists():
         raise RuntimeError(f"Couldn't move it to the Recycle Bin (error {res}).")
 
 
