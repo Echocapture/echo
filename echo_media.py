@@ -149,6 +149,7 @@ class Capture:
         self.cover = False
         self.thumb = None
         self.ready = False
+        self.busy = False      # its length and thumbnail are being read
 
     @property
     def title(self):
@@ -210,9 +211,11 @@ class Gallery:
                 self.on_change()
         threading.Thread(target=run, daemon=True, name="scan").start()
 
-    def recent(self, n=6):
-        # Answer straight away from the last scan (never touching the disk on the UI thread);
-        # if that scan is more than a moment old, refresh it in the background.
+    def recent(self, n=6, load=True):
+        """The newest `n` captures. Answers straight away from the last scan (never touching the
+        disk on the UI thread); if that scan is more than a moment old, it's refreshed in the
+        background. load=False (the preview's long list) reads no lengths or thumbnails ahead:
+        each one is read when it's opened (ensure)."""
         cached = self._scan
         if not cached or time.monotonic() - cached[0] >= 1.5:
             self._rescan()
@@ -222,8 +225,10 @@ class Gallery:
             for mtime, p in files[:n]:
                 c = self._cache.get(p)
                 if c is None or c.mtime != mtime:
-                    c = self._cache[p] = Capture(p, mtime)
-                    self._todo.put(c)
+                    c = Capture(p, mtime)
+                    if load:
+                        self._cache[p] = c
+                        self._todo.put(c)
                 out.append(c)
             if len(self._cache) > 40:  # forget old entries so memory stays small
                 keep = {c.path for c in out}
@@ -266,24 +271,35 @@ class Gallery:
             self._cache.pop(c.path, None)
         self._rescan()
 
+    def ensure(self, c):
+        """Read this capture's length and thumbnail now, ahead of the queue (it's being opened)."""
+        if not c.ready and not c.busy:
+            c.busy = True
+            threading.Thread(target=self._load, args=(c,), daemon=True, name="thumb-now").start()
+
     def _worker(self):
         while True:
             c = self._todo.get()
-            try:
-                if c.kind == "video":
-                    c.dur, c.cover, c.size = probe(self.ff, c.path)
+            if not c.ready and not c.busy:
+                c.busy = True
+                self._load(c)
+
+    def _load(self, c):
+        try:
+            if c.kind == "video":
+                c.dur, c.cover, c.size = probe(self.ff, c.path)
+                if c.thumb is None:
+                    c.thumb = frame_at(self.ff, c.path, 0, cover=True) if c.cover else None
                     if c.thumb is None:
-                        c.thumb = frame_at(self.ff, c.path, 0, cover=True) if c.cover else None
-                        if c.thumb is None:
-                            c.thumb = frame_at(self.ff, c.path, max(0.0, c.dur - 0.5))
-                elif c.thumb is None:
-                    c.thumb = image_thumb(c.path)
-                    with Image.open(c.path) as im:
-                        c.size = im.size
-            except Exception:
-                log.exception("thumbnail failed for %s", c.path)
-            c.ready = True
-            self.on_change()
+                        c.thumb = frame_at(self.ff, c.path, max(0.0, c.dur - 0.5))
+            elif c.thumb is None:
+                c.thumb = image_thumb(c.path)
+                with Image.open(c.path) as im:
+                    c.size = im.size
+        except Exception:
+            log.exception("thumbnail failed for %s", c.path)
+        c.ready = True
+        self.on_change()
 
 
 class VideoPlayer:

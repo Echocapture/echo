@@ -25,6 +25,7 @@ import ctypes
 import datetime
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -43,7 +44,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V43"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V44"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -1375,6 +1376,25 @@ gdi32.DeleteDC.argtypes = [wintypes.HDC]
 WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = 0x80000, 0x80, 0x08000000
 
 
+_fine_users = [0]
+
+
+def fine_timers(on):
+    """Precise 1 ms timers while something animates. Windows' default 15.6 ms ticks cap the
+    slides and fades at ~64 frames a second; switched back the moment no animation runs."""
+    try:
+        if on:
+            if _fine_users[0] == 0:
+                ctypes.windll.winmm.timeBeginPeriod(1)
+            _fine_users[0] += 1
+        elif _fine_users[0] > 0:
+            _fine_users[0] -= 1
+            if _fine_users[0] == 0:
+                ctypes.windll.winmm.timeEndPeriod(1)
+    except (OSError, AttributeError):
+        pass
+
+
 class LayeredWindow:
     """A borderless, always-on-top window whose whole look is one Pillow RGBA image."""
 
@@ -1394,6 +1414,7 @@ class LayeredWindow:
         self.alpha = 0
         self.size = (0, 0)
         self._anim = None
+        self._fine = False         # holding precise timers for an animation
         self._surface = None
         self.alive = True
 
@@ -1454,6 +1475,9 @@ class LayeredWindow:
         if self._anim:
             self.top.after_cancel(self._anim)
             self._anim = None
+        if not self._fine:
+            self._fine = True
+            fine_timers(True)
         frm = (self.x, self.y, self.alpha)
         start = time.perf_counter()
 
@@ -1467,14 +1491,21 @@ class LayeredWindow:
                 self._anim = self.top.after(8, step)
             else:
                 self._anim = None
+                self._release_fine()
                 self.sync()
                 if done:
                     done()
 
         step()
 
+    def _release_fine(self):
+        if self._fine:
+            self._fine = False
+            fine_timers(False)
+
     def destroy(self):
         self.alive = False
+        self._release_fine()
         self._free_surface()
         try:
             self.top.destroy()
@@ -1487,6 +1518,7 @@ _FONT_FILES = {"regular": ["segoeui.ttf"], "semibold": ["seguisb.ttf", "segoeuib
                "icons": ["SegoeIcons.ttf", "segmdl2.ttf"]}
 _fonts = {}
 _sprites = {}
+_sprites_lock = threading.Lock()
 
 
 def ui_font(kind, px):
@@ -1503,11 +1535,17 @@ def ui_font(kind, px):
 
 
 def _cached(key, make):
-    if key not in _sprites:
-        if len(_sprites) > 64:
-            _sprites.clear()
-        _sprites[key] = make()
-    return _sprites[key]
+    """Drawn once, then reused. When full, the least recently used pictures go (emptying it all
+    at once made the next frames redraw everything: a visible stutter)."""
+    with _sprites_lock:
+        im = _sprites.pop(key, None)
+    if im is None:
+        im = make()              # (outside the lock: making one can ask for others)
+    with _sprites_lock:
+        while len(_sprites) >= 160:
+            del _sprites[next(iter(_sprites))]
+        _sprites[key] = im       # (dicts keep order: this marks it as just used)
+    return im
 
 
 def tinted(rgb, alpha, mask):
@@ -1517,15 +1555,35 @@ def tinted(rgb, alpha, mask):
     return im
 
 
+def _rrect_direct(w, h, r, fill, outline, width):
+    ss = 4     # drawn 4x larger, then scaled down: smooth edges
+    big = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+    ImageDraw.Draw(big).rounded_rectangle(
+        (0, 0, w * ss - 1, h * ss - 1), radius=int(r * ss), fill=fill,
+        outline=outline, width=int(width * ss) if outline else 0)
+    return big.resize((w, h), Image.LANCZOS)
+
+
 def rrect(w, h, r, fill, outline=None, width=1):
-    """Anti-aliased rounded rectangle (drawn 4x larger, then scaled down)."""
+    """Anti-aliased rounded rectangle."""
     def make():
-        ss = 4
-        big = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
-        ImageDraw.Draw(big).rounded_rectangle(
-            (0, 0, w * ss - 1, h * ss - 1), radius=int(r * ss), fill=fill,
-            outline=outline, width=int(width * ss) if outline else 0)
-        return big.resize((w, h), Image.LANCZOS)
+        # Big shapes: only the corners are drawn finely. The straight edges and the middle are
+        # the same all along, so they're stretched from one row / column: the same picture,
+        # pixel for pixel, 25-90x faster (a large panel took up to 150 ms the first time).
+        R = int(math.ceil(r)) + 3
+        if w < 2 * R + 8 or h < 2 * R + 8 or w * h < 60000:
+            return _rrect_direct(w, h, r, fill, outline, width)
+        k = 2 * R + 1
+        sm = _rrect_direct(k, k, r, fill, outline, width)
+        out = Image.new("RGBA", (w, h), sm.getpixel((R, R)))
+        for sx, sy, dx, dy in ((0, 0, 0, 0), (R + 1, 0, w - R, 0), (0, R + 1, 0, h - R),
+                               (R + 1, R + 1, w - R, h - R)):
+            out.paste(sm.crop((sx, sy, sx + R, sy + R)), (dx, dy))
+        out.paste(sm.crop((R, 0, R + 1, R)).resize((w - 2 * R, R), Image.NEAREST), (R, 0))
+        out.paste(sm.crop((R, R + 1, R + 1, k)).resize((w - 2 * R, R), Image.NEAREST), (R, h - R))
+        out.paste(sm.crop((0, R, R, R + 1)).resize((R, h - 2 * R), Image.NEAREST), (0, R))
+        out.paste(sm.crop((R + 1, R, k, R + 1)).resize((R, h - 2 * R), Image.NEAREST), (w - R, R))
+        return out
     return _cached(("rrect", w, h, r, fill, outline, width), make)
 
 
@@ -2385,6 +2443,7 @@ class Overlay:
             self.card.fade(255, 180)
         self.still = False
         self._clear_card_overlay()   # a photo never gets the video controls; trim's pause is gone
+        self.app.gallery.ensure(cap)  # its length (for the seek bar), if it isn't known yet
         if cap.kind == "video":
             self.start_player()
         else:
@@ -2403,7 +2462,7 @@ class Overlay:
     def _nav_list(self):
         """Every capture, newest first, read once per preview session (not on every redraw)."""
         if getattr(self, "_nav_caps", None) is None:
-            self._nav_caps = self.app.gallery.recent(200)
+            self._nav_caps = self.app.gallery.recent(200, load=False)   # each read when opened
             self._nav_index = {c.path: i for i, c in enumerate(self._nav_caps)}
         return self._nav_caps
 
@@ -2723,6 +2782,15 @@ class Overlay:
         threading.Thread(target=work, daemon=True).start()
 
     def enter_trim(self):
+        if not self.cap.dur:     # opened before its length was read: read it now (a moment)
+            try:
+                self.cap.dur = media.probe(self.app.ffmpeg, self.cap.path)[0]
+            except Exception:
+                log.exception("couldn't read the clip's length")
+            if not self.cap.dur:
+                self.app.toasts.show("Can't trim this clip", "Echo couldn't read how long it is.",
+                                     icon=ICON_ERROR, icon_color=RED, ms=5000)
+                return
         self.mode, self.title = "trim", "Trim"
         self.t_in, self.t_out, self.handle = 0.0, self.cap.dur, 0
         self._load_strip()
@@ -2940,6 +3008,7 @@ class Overlay:
         self.scfg = dict(self.app.cfg, **self.app.pending_cfg)   # incl. changes waiting for a recording
         self.rows = setting_rows(self.scfg)
         self.srow, self.snote, self._tab_hover = 0, None, None
+        self._news = None          # the What's new page over Settings, while it's open
         refresh_mic_names(lambda changed: changed and self.app.post(self._mics_listed))
         self._svalues = {}
         self._list_key = None
@@ -3019,7 +3088,7 @@ class Overlay:
         elif row.kind == "link":
             self.open_link(row.options)
         elif row.kind == "button":
-            getattr(self.app, row.options[1])()      # its notice shows at the top right
+            getattr(self.app, row.options[1])()
 
     def open_link(self, url):
         """Open a web page; the menu closes so the browser comes to the front (no taskbar flash)."""
@@ -3217,6 +3286,8 @@ class Overlay:
         bwid = W - pad + int(28 * s) - bx
         img.alpha_composite(rrect(bwid, help_h, 18 * s, fg(14), fg(30), max(1, round(s))), (bx, help_y))
         self._draw_settings_help(img, d, row, bx, help_y, bwid, help_h)
+        if getattr(self, "_news", None) is not None:
+            self._draw_news(img, shape, W, H)
 
         # in the middle of the screen, always clear of the key hints at the bottom
         x = (self.W - W) // 2
@@ -3226,6 +3297,106 @@ class Overlay:
             self.scard.animate((x, y, 255), 220)
         else:
             self.scard.draw(img, x, y)
+
+    # -- What's new: a page in the middle of Settings ------------------------------
+    def show_news(self, changes):
+        """Open What's new over Settings: `changes` is the list, None while it loads, "error" if it
+        couldn't be read."""
+        if self.mode != "settings" or self.closing or self.capturing_key:
+            return
+        hover = (self._news or {}).get("hover")
+        self._news = {"changes": changes, "hover": hover}
+        self.draw_settings_card()
+
+    def close_news(self):
+        if getattr(self, "_news", None) is not None:
+            self._news = None
+            if self.scard:
+                self.scard.top.config(cursor="")
+            self.draw_settings_card()
+
+    def _draw_news(self, img, shape, W, H):
+        s, news = self.s, self._news
+        img.alpha_composite(tinted(T["shade"], 185, shape))       # Settings fades back behind it
+        changes = news["changes"]
+        sw, pad = int(640 * s), int(30 * s)
+        tf, sf = ui_font("semibold", 21 * s), ui_font("regular", 15 * s)
+        bf, btf = ui_font("regular", 16 * s), ui_font("semibold", 15.5 * s)
+        line_h, gap, dia, btn_h = int(24 * s), int(9 * s), int(48 * s), int(44 * s)
+        top = pad + dia + int(22 * s) + int(22 * s)       # heading, line, space
+        bottom = int(28 * s) + btn_h + pad                 # space, buttons
+        room = H - int(56 * s) - top - bottom              # the page always fits inside Settings
+        textw = sw - 2 * pad - int(22 * s)
+        items, used = [], 0
+        if isinstance(changes, list):
+            maxl = max(1, room // line_h - 1)       # (one line kept for "…and more")
+            for c in (changes or ["Fixes and improvements."]):
+                lines = wrap_text(str(c), bf, textw, 4)
+                if used + len(lines) + (len(items) * gap) // line_h > maxl:
+                    items.append(["\u2026and more on the Echo page"])
+                    break
+                items.append(lines)
+                used += len(lines)
+        else:
+            msg = ("Loading\u2026" if changes is None else
+                   "Couldn't load what's new. Check your internet connection, or see every update on the Echo page.")
+            items.append(wrap_text(msg, bf, textw, 3))
+        body = sum(len(l) * line_h for l in items) + gap * (len(items) - 1)
+        sh = min(H - int(56 * s), top + body + bottom)
+        sx, sy = (W - sw) // 2, (H - sh) // 2
+        blur = max(2, int(14 * s))
+        paste_clipped(img, shadow_sprite(sw, sh, int(22 * s), blur, 170), sx - blur * 3, sy - blur * 3 + int(6 * s))
+        img.alpha_composite(rrect(sw, sh, int(22 * s), bgc("panel", 255), fg(30), max(1, round(s))), (sx, sy))
+        d = ImageDraw.Draw(img, "RGBA")
+        x0, y = sx + pad, sy + pad
+        cx, cy = x0 + dia // 2, y + dia // 2
+        g = glow_sprite(dia)
+        paste_clipped(img, g, cx - g.width // 2, cy - g.height // 2)
+        img.alpha_composite(rrect(dia, dia, dia / 2, acc()), (cx - dia // 2, cy - dia // 2))
+        draw_centered(d, cx, cy, ICON_NEWS, ui_font("icons", 20 * s), on_acc())
+        tx = x0 + dia + int(16 * s)
+        d.text((tx, cy - int(2 * s)), f"What's new in Echo {APP_VERSION}", font=tf, fill=fg(), anchor="ls")
+        d.text((tx, cy + int(6 * s)), "The version you have", font=sf, fill=fg(150), anchor="lt")
+        y += dia + int(22 * s)
+        img.alpha_composite(Image.new("RGBA", (sw - 2 * pad, max(1, round(s))), fg(30)), (x0, y))
+        y += int(22 * s)
+        for lines in items:
+            plain = not isinstance(changes, list) or lines[0].startswith("\u2026")
+            if not plain:
+                r = int(3 * s)
+                bx, by = x0 + int(5 * s), y + line_h // 2
+                d.ellipse((bx - r, by - r, bx + r, by + r), fill=fg(200))
+            for k, ln in enumerate(lines):
+                d.text((x0 + (0 if plain else int(22 * s)), y + k * line_h + line_h // 2), ln, font=bf,
+                       fill=fg(150 if plain else 230), anchor="lm")
+            y += len(lines) * line_h + gap
+        # buttons: All updates (quiet) and Close (like the selected item)
+        by = sy + sh - pad - btn_h
+        bw_c, bw_a = int(120 * s), int(150 * s)
+        cxb = sx + sw - pad - bw_c
+        axb = cxb - int(10 * s) - bw_a
+        hv = news.get("hover")
+        self._news_boxes = {"close": (cxb, by, cxb + bw_c, by + btn_h)}
+        if RELEASES_PAGE:
+            self._news_boxes["all"] = (axb, by, axb + bw_a, by + btn_h)
+            img.alpha_composite(rrect(bw_a, btn_h, btn_h / 2, fg(34 if hv == "all" else 16), fg(60),
+                                      max(1, round(s))), (axb, by))
+            draw_centered(d, axb + bw_a / 2, by + btn_h / 2, "All updates", btf, fg(255 if hv == "all" else 210))
+        img.alpha_composite(rrect(bw_c, btn_h, btn_h / 2, acc() if hv == "close" else acc(232)), (cxb, by))
+        draw_centered(d, cxb + bw_c / 2, by + btn_h / 2, "Close", btf, on_acc())
+        self._news_rect = (sx, sy, sx + sw, sy + sh)
+
+    def _news_hit(self, e):
+        return next((k for k, (x0, y0, x1, y1) in getattr(self, "_news_boxes", {}).items()
+                     if x0 <= e.x <= x1 and y0 <= e.y <= y1), None)
+
+    def _news_click(self, e):
+        what = self._news_hit(e)
+        x0, y0, x1, y1 = getattr(self, "_news_rect", (0, 0, 0, 0))
+        if what == "all":
+            self.open_link(RELEASES_PAGE)
+        elif what == "close" or not (x0 <= e.x <= x1 and y0 <= e.y <= y1):   # or a click beside it
+            self.close_news()
 
     def _draw_settings_help(self, img, d, row, bx, by, bw, bh):
         s = self.s
@@ -3414,7 +3585,7 @@ class Overlay:
         return None
 
     def _settings_wheel(self, e):
-        if self.mode != "settings" or self.capturing_key:
+        if self.mode != "settings" or self.capturing_key or self._news is not None:
             return
         self.srow = max(0, min(len(self.rows) - 1, self.srow + (1 if e.delta < 0 else -1)))
         self.draw_settings_card()
@@ -3426,11 +3597,21 @@ class Overlay:
         return None
 
     def _settings_leave(self, e):
+        if self._news is not None and self._news.get("hover"):
+            self._news["hover"] = None
+            self.draw_settings_card()
         if getattr(self, "_tab_hover", None) is not None:
             self._tab_hover = None
             self.draw_settings_card()
 
     def _settings_hover(self, e):
+        if self._news is not None:
+            h = self._news_hit(e)
+            self.scard.top.config(cursor="hand2" if h else "")
+            if h != self._news.get("hover"):
+                self._news["hover"] = h
+                self.draw_settings_card()
+            return
         t = self._tab_hit(e)
         if t != getattr(self, "_tab_hover", None):
             self._tab_hover = t
@@ -3453,6 +3634,8 @@ class Overlay:
         log.info("settings click at %s,%s", e.x, e.y)
         if self.capturing_key:
             return
+        if self._news is not None:
+            return self._news_click(e)
         t = self._tab_hit(e)
         if t is not None:
             return self.go_tab(t)
@@ -3548,6 +3731,10 @@ class Overlay:
             self.enter_viewer(self.cap)
 
     def key_settings(self, name):
+        if self._news is not None:          # What's new is open: Enter or Esc closes it
+            if name in ("enter", "back"):
+                self.close_news()
+            return
         if name in ("up", "down"):
             self.srow = max(0, min(len(self.rows) - 1, self.srow + (-1 if name == "up" else 1)))
             self.draw_settings_card()
@@ -3744,7 +3931,6 @@ def progress_ring(dia, frac, s):
     if frac > 0:
         d.arc(box, -90, -90 + 360 * frac, fill=acc(), width=w)
         if frac < 1:     # round ends
-            import math
             r, c = (S - w) / 2, S / 2
             for ang in (-90, -90 + 360 * frac):
                 a = math.radians(ang)
@@ -3866,9 +4052,7 @@ class Toast:
 
 def render_update_card(s, info, current, hover=None):
     """The update notice, opened up: what's new in the version on offer, then Later / Update now.
-    With info["kind"] == "news" it shows what's new in the version you have, with All updates /
-    Close. Returns (image, margin, {"later": box, "update": box}) with boxes in image pixels."""
-    news = info.get("kind") == "news"
+    Returns (image, margin, {"later": box, "update": box}) with boxes in image pixels."""
     W = int(440 * s)
     pad = int(24 * s)
     tf, sf = ui_font("semibold", 18 * s), ui_font("regular", 14.5 * s)
@@ -3901,18 +4085,16 @@ def render_update_card(s, info, current, hover=None):
     g = glow_sprite(dia)
     paste_clipped(img, g, cx - g.width // 2, cy - g.height // 2)
     img.alpha_composite(rrect(dia, dia, dia / 2, acc()), (cx - dia // 2, cy - dia // 2))
-    draw_centered(d, cx, cy, ICON_NEWS if news else ICON_UPDATE, ui_font("icons", 18 * s), on_acc())
+    draw_centered(d, cx, cy, ICON_UPDATE, ui_font("icons", 18 * s), on_acc())
     tx = x0 + dia + int(14 * s)
     size = info.get("size")
     sub = f"You have {current}" + (f"  \u00B7  {size / 1e6:.0f} MB download" if size else "")
     title = f"Echo {info['version']} is available"
-    if news:
-        title, sub = f"What's new in Echo {info['version']}", "The version you have"
     d.text((tx, cy - int(2 * s)), ellipsize(title, tf, W - pad - (tx - m)),
            font=tf, fill=fg(), anchor="ls")
     d.text((tx, cy + int(5 * s)), ellipsize(sub, sf, W - pad - (tx - m)), font=sf, fill=fg(160), anchor="lt")
     y += head_h + int(20 * s)
-    d.line((x0, y, m + W - pad, y), fill=fg(26), width=max(1, round(s)))
+    img.alpha_composite(Image.new("RGBA", (W - 2 * pad, max(1, round(s))), fg(30)), (x0, y))
     y += int(1 * s) + int(18 * s)
     d.text((x0, y + int(9 * s)), "WHAT'S NEW", font=hf, fill=fg(140), anchor="lm")
     y += int(18 * s) + int(10 * s)
@@ -3928,16 +4110,16 @@ def render_update_card(s, info, current, hover=None):
         y += len(lines) * line_h + gap
     y += int(24 * s) - gap
     # buttons: Later (quiet) and Update now (white, like the menu's selected item)
-    bw_l, bw_u = (int(140 * s), int(120 * s)) if news else (int(110 * s), int(170 * s))
+    bw_l, bw_u = int(110 * s), int(170 * s)
     ux = m + W - pad - bw_u
     lx = ux - int(10 * s) - bw_l
     boxes = {"later": (lx, y, lx + bw_l, y + btn_h), "update": (ux, y, ux + bw_u, y + btn_h)}
     hl = hover == "later"
     img.alpha_composite(rrect(bw_l, btn_h, btn_h / 2, fg(34 if hl else 16), fg(60),
                               max(1, round(s))), (lx, y))
-    draw_centered(d, lx + bw_l / 2, y + btn_h / 2, "All updates" if news else "Later", btf, fg(255 if hl else 210))
+    draw_centered(d, lx + bw_l / 2, y + btn_h / 2, "Later", btf, fg(255 if hl else 210))
     img.alpha_composite(rrect(bw_u, btn_h, btn_h / 2, acc() if hover == "update" else acc(232)), (ux, y))
-    draw_centered(d, ux + bw_u / 2, y + btn_h / 2, "Close" if news else "Update now", btf, on_acc())
+    draw_centered(d, ux + bw_u / 2, y + btn_h / 2, "Update now", btf, on_acc())
     return img, m, boxes
 
 
@@ -4000,6 +4182,7 @@ class UpdateCard(Toast):
             if self.win._anim:                 # the shrinking places this window itself
                 self.win.top.after_cancel(self.win._anim)
                 self.win._anim = None
+                self.win._release_fine()
             f = 1 - (1 - k) ** 3               # ease out
             w, h = int(cw + (tw - cw) * f), int(ch + (th - ch) * f)
             r = 22 * s + (h / 2 - 22 * s) * f
@@ -4035,15 +4218,7 @@ class UpdateCard(Toast):
         if self.as_toast:
             return Toast._click(self, e)
         what = self._at(e)
-        if self.info.get("kind") == "news":
-            if what == "later" and RELEASES_PAGE:
-                try:
-                    os.startfile(RELEASES_PAGE)
-                except OSError:
-                    log.exception("could not open the releases page")
-            if what in ("later", "update"):
-                self.dismiss()
-        elif what == "update":
+        if what == "update":
             self.mgr.app.install_update(card=self)
         elif what == "later":
             self.dismiss()
@@ -4109,16 +4284,6 @@ class Toasts:
                 return t
             if getattr(t, "on_click", None) == self.app.open_update_card:
                 t.dismiss()
-        t = UpdateCard(self, info)
-        self.items.append(t)
-        self.layout()
-        return t
-
-    def show_news(self, info):
-        """The "What's new" card for the version you have (one at a time)."""
-        for t in list(self.items):
-            if isinstance(t, UpdateCard) and t.info.get("kind") == "news" and not t.closing:
-                return t
         t = UpdateCard(self, info)
         self.items.append(t)
         self.layout()
@@ -4912,39 +5077,37 @@ class App:
         threading.Thread(target=work, daemon=True, name="update-check-now").start()
 
     def tray_whats_new(self):
-        """Show what changed in the version you have (read from its release page, then kept)."""
+        """Show what changed in the version you have, as a page in the middle of Settings (read
+        from its release page once, then kept)."""
+        self.tray_open_settings()
+        ov = self.overlay
+        if not ov or ov.mode != "settings" or ov.closing:
+            return
+        try:     # kept from last time: no waiting, no internet needed
+            cached = json.loads(NEWS_CACHE.read_text(encoding="utf-8"))
+            if cached.get("version") == APP_VERSION and cached.get("changes") and isinstance(cached["changes"], list):
+                return ov.show_news([str(c) for c in cached["changes"]])
+        except (OSError, ValueError, AttributeError):
+            pass
+        ov.show_news(None)
         if getattr(self, "_news_busy", False):
             return
         self._news_busy = True
-        t = None
 
         def work():
             try:
                 changes = fetch_whats_new()
             except Exception as e:
                 log.info("couldn't read what's new: %s", e)
-                self.post(lambda: done(None))
-                return
+                changes = None
             self.post(lambda: done(changes))
 
         def done(changes):
             self._news_busy = False
-            if t is not None:
-                t.dismiss()
-            if changes is None:
-                self.toasts.show("Couldn't load what's new", "Click to see it on the Echo page instead.",
-                                 icon=ICON_ERROR, icon_color=RED, ms=5000,
-                                 on_click=lambda: RELEASES_PAGE and os.startfile(RELEASES_PAGE))
-            else:
-                self.toasts.show_news({"kind": "news", "version": APP_VERSION, "changes": changes})
+            o = self.overlay
+            if o and o.mode == "settings" and not o.closing and getattr(o, "_news", None) is not None:
+                o.show_news(changes or "error")
 
-        try:     # kept from last time: no waiting, no internet needed
-            cached = json.loads(NEWS_CACHE.read_text(encoding="utf-8"))
-            if cached.get("version") == APP_VERSION and cached.get("changes") and isinstance(cached["changes"], list):
-                return done([str(c) for c in cached["changes"]])
-        except (OSError, ValueError, AttributeError):
-            pass
-        t = self.toasts.show("Loading what's new…", f"Echo {APP_VERSION}", icon=ICON_NEWS, busy=True, ms=0)
         threading.Thread(target=work, daemon=True, name="whats-new").start()
 
     def tray_support(self):
@@ -4959,6 +5122,8 @@ class App:
     def tray_open_settings(self):
         if not self.overlay:
             self.overlay = Overlay(self, Press(grab=False))
+        if self.overlay.mode in ("viewer", "trim", "confirm", "trimsave"):
+            self.overlay.leave_viewer()   # the preview closes (it kept playing behind Settings)
         if self.overlay.mode != "settings":
             self.overlay.enter_settings()
         self._hold_focus()
