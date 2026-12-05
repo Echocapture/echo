@@ -11,8 +11,6 @@ Something great happens? Press a key and keep it.
 
 Free and open source · Windows 10 & 11 (64-bit) · [What's new](https://github.com/Echocapture/echo/releases)
 
-<a href="https://ko-fi.com/bogzie"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support Echo on Ko-fi"></a>
-
 </div>
 
 ![The Echo menu over a game](images/1-menu.png)
