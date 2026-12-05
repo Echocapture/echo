@@ -1,4 +1,4 @@
-ECHO BETA V44
+ECHO BETA V45
 =============
 
 Echo quietly keeps the last 15 minutes of your screen and sound in the
@@ -103,7 +103,8 @@ GOOD TO KNOW
   version you have, right-click the tray icon > "What's new" (or Settings >
   System > What's new).
 - Menu style: Settings > Look > "Menu style" changes how the menu, Settings,
-  notices and tray menu look: Classic, Midnight, Neon, Sunset, Forest or Light.
+  notices and tray menu look: Classic, Midnight, Neon, Sunset, Forest, Light,
+  Aero, Aero Night, Forest Glass, Abyss, Bio, Storm or DORFic.
   The menu changes as you pick, so you can try them all.
 - Saving to an external drive? If it isn't connected when you save, Echo saves on
   this PC instead (Videos\Echo) and says so, so nothing is lost.

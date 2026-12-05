@@ -49,9 +49,9 @@ Free and open source · Windows 10 & 11 (64-bit) · [What's new](https://github.
 
 ![Settings](images/5-settings.png)
 
-**Menu styles.** Pick a look in Settings → **Look** → Menu style: Classic, Midnight, Neon, Sunset, Forest or Light. Each one styles the menu, Settings, notices and tray menu together, and the menu changes as you pick.
+**Menu styles.** Pick a look in Settings → **Look** → Menu style: Classic, Midnight, Neon, Sunset, Forest, Light, Aero, Aero Night, Forest Glass, Abyss, Bio, Storm or DORFic. Aero and Aero Night are inspired by Frutiger Aero (glossy buttons, sky-blue glass, bubbles); Forest Glass, Abyss, Bio, Storm and DORFic are its dark, moody side. Each one styles the menu, Settings, notices and tray menu together, and the menu changes as you pick.
 
-![The six menu styles](images/8-menu-styles.png)
+![Some of the menu styles](images/8-menu-styles.png)
 
 **Notices.** A small notice confirms every save; click it to see the file. While you record, a REC timer shows how long it's been going.
 

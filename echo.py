@@ -28,6 +28,7 @@ import logging
 import math
 import os
 import queue
+import random
 import re
 import shutil
 import subprocess
@@ -44,7 +45,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V44"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V45"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -1548,10 +1549,48 @@ def _cached(key, make):
     return im
 
 
+def vgradient(w, h, top, bottom):
+    """A picture fading from colour `top` to `bottom`, top to bottom."""
+    col = Image.new("RGB", (1, 2))
+    col.putpixel((0, 0), tuple(top[:3]))
+    col.putpixel((0, 1), tuple(bottom[:3]))
+    return col.resize((max(1, w), max(1, h)), Image.BILINEAR).convert("RGBA")
+
+
+def _sky_part(rgb):
+    """In a style with a sky (Aero), the panel colours become a gentle top-to-bottom fade."""
+    sky = T.get("sky")
+    return sky if sky and tuple(rgb[:3]) in (T["panel"], T["shade"]) else None
+
+
 def tinted(rgb, alpha, mask):
     """A picture of one colour, shaped by `mask` (an "L" image), at most `alpha` opaque."""
-    im = Image.new("RGBA", mask.size, (*rgb[:3], 0))
+    sky = _sky_part(rgb)
+    im = vgradient(*mask.size, *sky) if sky else Image.new("RGBA", mask.size, (*rgb[:3], 0))
     im.putalpha(mask if alpha >= 255 else mask.point(lambda v: v * alpha // 255))
+    return im
+
+
+def _glossy(w, h, r, alpha, top, bottom):
+    """A glassy highlight: a deep gradient with a white shine across its top half (Aero)."""
+    shape = rrect(w, h, r, (255, 255, 255, 255)).getchannel("A")
+    im = vgradient(w, h, top, bottom)
+    im.putalpha(shape if alpha >= 255 else shape.point(lambda v: v * alpha // 255))
+    # the shine: an inset rounded shape over the top half, white fading out downwards
+    inset = max(1, round(min(w, h) * 0.07))
+    sw_, sh_ = w - 2 * inset, max(2, int(h * 0.48))
+    if sw_ > 4:
+        sr = max(1.0, min(r - inset, sh_ / 2, sw_ / 2))
+        smask = rrect(sw_, sh_, sr, (255, 255, 255, 255)).getchannel("A")
+        fade = Image.linear_gradient("L").resize((sw_, sh_)).point(lambda v: int((255 - v) * 0.62 + 18))
+        shine = Image.new("RGBA", (sw_, sh_), (255, 255, 255, 0))
+        shine.putalpha(ImageChops.multiply(smask, fade))
+        im.alpha_composite(shine, (inset, inset))
+    # a soft light along the bottom edge, like light passing through glass
+    glow = Image.new("RGBA", (w, h), (*top[:3], 0))
+    g = Image.linear_gradient("L").resize((w, h)).point(lambda v: max(0, v - 150) * 80 // 105)
+    glow.putalpha(ImageChops.multiply(shape, g))
+    im.alpha_composite(glow)
     return im
 
 
@@ -1566,6 +1605,24 @@ def _rrect_direct(w, h, r, fill, outline, width):
 
 def rrect(w, h, r, fill, outline=None, width=1):
     """Anti-aliased rounded rectangle."""
+    gloss, sky = T.get("gloss"), _sky_part(fill) if fill else None
+    fa = fill[3] if fill and len(fill) > 3 else 255
+    if gloss and fill and tuple(fill[:3]) == T["accent"] and fa >= 200:
+        def fancy():
+            im = _glossy(w, h, r, fa, *gloss)
+            if outline:
+                im.alpha_composite(rrect(w, h, r, (0, 0, 0, 0), outline, width))
+            return im
+        return _cached(("gloss", w, h, r, fill, outline, width, gloss), fancy)
+    if sky:
+        def fancy():
+            shape = rrect(w, h, r, (255, 255, 255, 255)).getchannel("A")
+            im = tinted(fill, fa, shape)
+            if outline:
+                im.alpha_composite(rrect(w, h, r, (0, 0, 0, 0), outline, width))
+            return im
+        return _cached(("sky", w, h, r, fill, outline, width, sky), fancy)
+
     def make():
         # Big shapes: only the corners are drawn finely. The straight edges and the middle are
         # the same all along, so they're stretched from one row / column: the same picture,
@@ -1590,7 +1647,8 @@ def rrect(w, h, r, fill, outline=None, width=1):
 def glow_sprite(dia):
     def make():
         pad = int(dia * 0.5)
-        im = Image.new("RGBA", (dia + 2 * pad,) * 2, (0, 0, 0, 0))
+        # (blurred over its own colour, see-through: over black its soft edge went grey on light styles)
+        im = Image.new("RGBA", (dia + 2 * pad,) * 2, (*T["glow"], 0))
         ImageDraw.Draw(im).ellipse((pad, pad, pad + dia, pad + dia), fill=(*T["glow"], T["glow_a"]))
         return im.filter(ImageFilter.GaussianBlur(pad / 2.4))
     return _cached(("glow", dia, T["glow"], T["glow_a"]), make)
@@ -1678,6 +1736,41 @@ THEMES = {
     "light": dict(name="Light", fg=(22, 24, 30), shade=(238, 240, 245), panel=(248, 249, 252),
                   card=(255, 255, 255), tile=(222, 225, 232), strip=(212, 216, 224),
                   accent=(24, 26, 34), on=(255, 255, 255), glow=(70, 80, 110), glow_a=70),
+    # inspired by Frutiger Aero: sky-blue glass, glossy aqua buttons with a shine, bubbles
+    "aero": dict(name="Aero", fg=(12, 42, 76), shade=(220, 241, 253), panel=(238, 249, 255),
+                 card=(250, 253, 255), tile=(198, 229, 247), strip=(186, 221, 243),
+                 accent=(28, 140, 224), on=(255, 255, 255), glow=(80, 200, 255), glow_a=135,
+                 gloss=((120, 212, 255), (14, 100, 196)),          # the highlight: top / bottom
+                 sky=((236, 250, 255), (188, 226, 248)),          # panels: top / bottom
+                 bubbles=True),
+    # the same glassy look at night: deep ocean-blue glass, glossy aqua, an aurora-green glow
+    "aero_night": dict(name="Aero Night", fg=(226, 244, 255), shade=(9, 32, 58), panel=(13, 42, 74),
+                       card=(18, 52, 90), tile=(28, 72, 114), strip=(32, 80, 124),
+                       accent=(34, 160, 232), on=(255, 255, 255), glow=(70, 230, 205), glow_a=125,
+                       gloss=((110, 214, 255), (8, 84, 168)),
+                       sky=((24, 68, 110), (6, 22, 44)),
+                       bubbles=True),
+    # DORFic: Aero's dark, moody side. Dark glass, glossy highlights, faint tech lines
+    "dorfic_forest": dict(name="Forest Glass", fg=(212, 238, 228), shade=(6, 20, 18), panel=(10, 30, 27),
+                          card=(14, 38, 34), tile=(24, 56, 51), strip=(28, 62, 57),
+                          accent=(30, 172, 136), on=(255, 255, 255), glow=(60, 226, 172), glow_a=120,
+                          gloss=((112, 232, 192), (6, 104, 82)), sky=((20, 54, 49), (3, 13, 12)), lines=True),
+    "dorfic_abyss": dict(name="Abyss", fg=(214, 240, 255), shade=(3, 8, 16), panel=(6, 14, 26),
+                         card=(9, 20, 36), tile=(18, 36, 60), strip=(22, 42, 68),
+                         accent=(0, 170, 230), on=(255, 255, 255), glow=(0, 210, 255), glow_a=130,
+                         gloss=((110, 225, 255), (0, 86, 150)), sky=((12, 30, 52), (1, 4, 9)), lines=True),
+    "dorfic_bio": dict(name="Bio", fg=(222, 246, 214), shade=(4, 12, 6), panel=(8, 20, 11),
+                       card=(12, 28, 16), tile=(24, 48, 28), strip=(28, 54, 32),
+                       accent=(110, 200, 30), on=(10, 26, 4), glow=(150, 255, 70), glow_a=120,
+                       gloss=((196, 250, 110), (58, 140, 10)), sky=((18, 44, 24), (2, 8, 4)), bubbles=True),
+    "dorfic_storm": dict(name="Storm", fg=(226, 232, 238), shade=(14, 17, 21), panel=(22, 26, 31),
+                         card=(28, 33, 39), tile=(44, 50, 58), strip=(50, 57, 66),
+                         accent=(150, 168, 186), on=(14, 18, 24), glow=(90, 200, 210), glow_a=110,
+                         gloss=((236, 242, 248), (96, 112, 130)), sky=((44, 52, 62), (8, 10, 13)), lines=True),
+    "dorfic_ember": dict(name="DORFic", fg=(240, 232, 224), shade=(12, 11, 10), panel=(20, 18, 17),
+                         card=(28, 25, 23), tile=(46, 41, 37), strip=(52, 46, 41),
+                         accent=(255, 102, 0), on=(255, 255, 255), glow=(255, 120, 30), glow_a=110,
+                         gloss=((255, 176, 72), (200, 64, 0)), sky=((40, 34, 30), (6, 5, 5)), lines=True),
 }
 T = {}
 
@@ -2127,12 +2220,68 @@ class Overlay:
 
     # -- background and shared drawing -------------------------------------------
     def _background(self):
+        sky = T.get("sky")
         col = Image.new("RGBA", (1, self.H))
         for y in range(self.H):
             k = min(1.0, y / (self.H * 0.2))
             k = k * k * (3 - 2 * k)
-            col.putpixel((0, y), (*T["shade"], int(252 * k)))
-        return col.resize((self.W, self.H), Image.NEAREST)
+            rgb = T["shade"]
+            if sky:          # Aero: bright sky at the top fading to a deeper blue
+                f = y / max(1, self.H - 1)
+                rgb = tuple(int(a + (b - a) * f) for a, b in zip(sky[0], sky[1]))
+            col.putpixel((0, y), (*rgb, int(252 * k)))
+        img = col.resize((self.W, self.H), Image.NEAREST)
+        if T.get("bubbles"):
+            img.alpha_composite(self._bubbles())
+        if T.get("lines"):
+            img.alpha_composite(self._lines())
+        return img
+
+    def _lines(self):
+        """Faint angled lines, like the edges of glass panes, one glowing in the accent colour
+        (DORFic). Drawn once per screen size and style, then reused."""
+        return _cached(("lines", self.W, self.H, self.s, T["key"]), self._make_lines)
+
+    def _make_lines(self):
+        s, W, H = self.s, self.W, self.H
+        layer = Image.new("RGBA", (W, H), (*T["fg"], 0))
+        y0, y1 = int(H * 0.18), H
+        dx = int((y1 - y0) * 0.55)
+        ss = 2                                 # each line drawn 2x in its own small box: smooth, quick
+        fade = Image.linear_gradient("L").resize((1, y1 - y0)).resize((dx + 8, y1 - y0))  # fades in downward
+        lines = [(x, (*T["fg"], a), 1.2) for x, a in ((0.70, 22), (0.76, 14), (0.83, 26), (0.90, 12),
+                                                      (0.05, 14), (0.11, 20))]
+        lines.append((0.795, (*T["glow"], 120), 2.4))      # the one line in the accent colour
+        for fx, col, wid in lines:
+            bw_, bh_ = (dx + 8) * ss, (y1 - y0) * ss
+            box = Image.new("RGBA", (bw_, bh_), (*col[:3], 0))
+            ImageDraw.Draw(box).line((4 * ss, bh_, 4 * ss + dx * ss, 0), fill=col,
+                                     width=max(1, round(wid * s * ss)))
+            box = box.resize((dx + 8, y1 - y0), Image.LANCZOS)
+            box.putalpha(ImageChops.multiply(box.getchannel("A"), fade))
+            paste_clipped(layer, box, int(W * fx) - 4, y0)
+        return layer
+
+    def _bubbles(self):
+        """A few soft, glassy bubbles drifting up the sides of the menu (Aero)."""
+        s, W, H = self.s, self.W, self.H
+        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        rnd = random.Random(11)          # the same bubbles every time
+        spots = [(rnd.uniform(0.02, 0.2), rnd.uniform(0.3, 0.95)) for _ in range(6)] +                 [(rnd.uniform(0.8, 0.98), rnd.uniform(0.3, 0.95)) for _ in range(6)]
+        for fx, fy in spots:
+            r = int(rnd.uniform(14, 60) * s)
+            cx, cy = int(W * fx), int(H * fy)
+            d = 2 * r
+            b = Image.new("RGBA", (d, d), (255, 255, 255, 0))
+            bd = ImageDraw.Draw(b)
+            bd.ellipse((0, 0, d - 1, d - 1), fill=(255, 255, 255, 22), outline=(255, 255, 255, 90),
+                       width=max(1, round(1.5 * s)))
+            hr = max(2, r // 3)          # the bright reflection near the top left
+            hx, hy = int(r * 0.55), int(r * 0.45)
+            bd.ellipse((hx - hr, hy - hr // 2, hx + hr, hy + hr // 2), fill=(255, 255, 255, 120))
+            b = b.filter(ImageFilter.GaussianBlur(max(0.6, 0.8 * s)))
+            paste_clipped(layer, b, cx - r, cy - r)
+        return layer
 
     def render(self):
         img = self.bg.copy()
@@ -4423,7 +4572,8 @@ class TrayMenu:
         img.alpha_composite(rrect(dot, dot, dot / 2, color), (tx, hy + int(21 * s)))
         d.text((tx + dot + int(6 * s), hy + int(18 * s)), ellipsize(text, sf, self.W - (tx - m) - int(12 * s) - dot),
                font=sf, fill=fg(150), anchor="lt")
-        d.rectangle((m + int(12 * s), m + self.head, m + self.W - int(12 * s), m + self.head), fill=fg(26))
+        img.alpha_composite(Image.new("RGBA", (self.W - int(24 * s), max(1, round(s))), fg(30)),
+                            (m + int(12 * s), m + self.head))     # (blended: not punched through)
         # items
         self.rows = []
         y = m + self.head + self.pad + int(2 * s)
