@@ -250,8 +250,9 @@ class Gallery:
         c.thumb, c.dur, c.ready = thumb, dur, thumb is not None
         with self._lock:
             self._cache[path] = c
-        if not c.ready or (c.kind == "video" and not dur):
-            self._todo.put(c)
+        if c.ready and (c.kind == "image" or dur):
+            c.sized = False    # its picture and length are known; only its size is still read
+        self._todo.put(c)
 
     def refresh(self, c):
         """Re-read one capture (after its cover changed or it was deleted)."""
@@ -280,7 +281,17 @@ class Gallery:
     def _worker(self):
         while True:
             c = self._todo.get()
-            if not c.ready and not c.busy:
+            if c.ready and not getattr(c, "sized", True):
+                c.sized = True
+                try:
+                    if c.kind == "video":
+                        c.size = probe(self.ff, c.path)[2]
+                    else:
+                        with Image.open(c.path) as im:
+                            c.size = im.size
+                except Exception:
+                    pass
+            elif not c.ready and not c.busy:
                 c.busy = True
                 self._load(c)
 

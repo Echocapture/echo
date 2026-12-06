@@ -35,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import uuid
 import warnings
 from ctypes import wintypes
@@ -45,7 +46,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V45"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V46"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -706,6 +707,8 @@ def clean_config(cfg):
         cfg["capture_mode"] = DEFAULTS["capture_mode"]
     if cfg["encoder"] not in ENCODERS:
         cfg["encoder"] = DEFAULTS["encoder"]
+    if cfg["menu_style"] not in THEMES:     # a style from another version
+        cfg["menu_style"] = DEFAULTS["menu_style"]
     if not cfg["ffmpeg"]:
         cfg["ffmpeg"] = DEFAULTS["ffmpeg"]
     return cfg
@@ -1670,12 +1673,37 @@ def echo_icon(size):
     return im.resize((size, size), Image.LANCZOS)
 
 
+def _shadow_direct(w, h, r, blur, alpha):
+    pad = blur * 3
+    im = Image.new("RGBA", (w + 2 * pad, h + 2 * pad), (0, 0, 0, 0))
+    im.alpha_composite(rrect(w, h, r, (0, 0, 0, alpha)), (pad, pad))
+    return im.filter(ImageFilter.GaussianBlur(blur))
+
+
 def shadow_sprite(w, h, r, blur, alpha):
     def make():
+        # Blur a small copy, then stretch its middle: along a straight edge the shadow doesn't
+        # change, so this is the same picture, pixel for pixel, at a fraction of the work.
         pad = blur * 3
-        im = Image.new("RGBA", (w + 2 * pad, h + 2 * pad), (0, 0, 0, 0))
-        im.alpha_composite(rrect(w, h, r, (0, 0, 0, alpha)), (pad, pad))
-        return im.filter(ImageFilter.GaussianBlur(blur))
+        k = int(r) + 2 * pad + 4
+        ws, hs = min(w, 2 * k + 1), min(h, 2 * k + 1)
+        small = _shadow_direct(ws, hs, r, blur, alpha)
+        if (ws, hs) == (w, h):
+            return small
+        W, H, (SW, SH) = w + 2 * pad, h + 2 * pad, small.size
+
+        def spans(cut, s_len, d_len, stretch):
+            if not stretch:
+                return [(0, s_len, 0, d_len)]
+            return [(0, cut, 0, cut), (cut, s_len - cut, cut, d_len - cut), (s_len - cut, s_len, d_len - cut, d_len)]
+        out = Image.new("RGBA", (W, H))
+        for sx0, sx1, dx0, dx1 in spans(k + pad, SW, W, ws < w):
+            for sy0, sy1, dy0, dy1 in spans(k + pad, SH, H, hs < h):
+                piece = small.crop((sx0, sy0, sx1, sy1))
+                if piece.size != (dx1 - dx0, dy1 - dy0):
+                    piece = piece.resize((dx1 - dx0, dy1 - dy0), Image.NEAREST)
+                out.paste(piece, (dx0, dy0))
+        return out
     return _cached(("shadow", w, h, r, blur, alpha), make)
 
 
@@ -2257,7 +2285,7 @@ class Overlay:
             box = Image.new("RGBA", (bw_, bh_), (*col[:3], 0))
             ImageDraw.Draw(box).line((4 * ss, bh_, 4 * ss + dx * ss, 0), fill=col,
                                      width=max(1, round(wid * s * ss)))
-            box = box.resize((dx + 8, y1 - y0), Image.LANCZOS)
+            box = box.reduce(ss)            # (each pixel the average of its 2x2: smooth, and quick)
             box.putalpha(ImageChops.multiply(box.getchannel("A"), fade))
             paste_clipped(layer, box, int(W * fx) - 4, y0)
         return layer
@@ -3108,7 +3136,11 @@ class Overlay:
                     title, sub = "Saved as a new clip instead", f"Couldn't replace the original: {problem}"[:120]
                 else:
                     title, sub = "Original replaced", f"{clock(b - a)}  \u00B7  the old one is in the Recycle Bin"
-            thumb = media.frame_at(app.ffmpeg, final, max(0.0, b - a - 0.5))
+            try:
+                thumb = media.frame_at(app.ffmpeg, final, max(0.0, b - a - 0.5))
+            except Exception:
+                log.exception("thumbnail of the trimmed clip failed")
+                thumb = None
             app.gallery.prime(final, thumb, b - a)
             app.post(lambda: toast.set(title, sub, icon=ICON_TRIM, on_click=app._reveal(final),
                                        **({"icon_color": RED, "ms": 7000} if failed else {})))
@@ -3143,7 +3175,7 @@ class Overlay:
         if target.exists():                  # (an .mkv original next to an .mp4 of the same name)
             return new, None
         try:
-            os.replace(new, target)
+            media.safe_replace(new, target, tries=20)   # antivirus may be reading the new file
             if mtime:
                 os.utime(target, (time.time(), mtime))   # keeps its place among your captures
             return target, None
@@ -4699,7 +4731,27 @@ class App:
         self.root.after(60, self._pump)
         self.root.after(1500, self._check_started)
         self.root.after(800, self._give_back_focus)
+        self.root.after(5000, self._warm_menu)
         self._start_update_checks()
+
+    def _warm_menu(self):
+        """Draw the menu style's backdrop ahead of time (in the background, once Echo has settled),
+        so even the first time the menu opens it doesn't wait for it."""
+        if not T.get("lines"):
+            return
+        w, h, s, key = self.root.winfo_screenwidth(), int(408 * self.scale), self.scale, T["key"]
+
+        def work():
+            stub = types.SimpleNamespace(s=s, W=w, H=h)
+            stub._make_lines = lambda: Overlay._make_lines(stub)
+            try:
+                Overlay._lines(stub)
+                if T["key"] != key:       # the style changed meanwhile: that drawing is the old one
+                    with _sprites_lock:
+                        _sprites.pop(("lines", w, h, s, key), None)
+            except Exception:
+                log.exception("couldn't draw the menu backdrop ahead")
+        threading.Thread(target=work, daemon=True, name="warm-menu").start()
 
     # -- plumbing ------------------------------------------------------------
     def post(self, fn, *args):
