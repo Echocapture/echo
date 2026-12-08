@@ -79,12 +79,18 @@ def image_thumb(path, width=THUMB_W):
 
 
 def encoder_args(enc, quality):
+    """Encoder settings for a re-encode (trim). `enc` is the recorder's encoder: the way it
+    captures (amf_direct, qsv_direct, nvenc_cuda...) doesn't matter here, only the brand. The
+    graphics-card encoders all take nv12 (Intel's takes nothing else); the CPU one yuv420p."""
     q = str(quality)
-    return {
+    hw = {
         "nvenc": ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", q, "-b:v", "0"],
         "amf": ["-c:v", "h264_amf", "-rc", "cqp", "-qp_i", q, "-qp_p", q],
         "qsv": ["-c:v", "h264_qsv", "-global_quality", q],
-    }.get(enc, ["-c:v", "libx264", "-preset", "veryfast", "-crf", q])
+    }.get(str(enc or "").split("_")[0])
+    if hw:
+        return hw + ["-pix_fmt", "nv12"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", q, "-pix_fmt", "yuv420p"]
 
 
 def safe_replace(src, dst, tries=40):
@@ -103,10 +109,16 @@ def safe_replace(src, dst, tries=40):
 def trim(ff, src, a, b, out, enc, quality):
     """Cut [a, b] seconds of src into a new file. Re-encodes so the cut is frame-exact."""
     tmp = out.with_name(out.name + ".part")
-    r = _ff(ff, ["-y", "-ss", f"{a:.3f}", "-i", str(src), "-t", f"{b - a:.3f}",
-                 "-map", "0:v:0", "-map", "0:a?", *encoder_args(enc, quality), "-pix_fmt", "yuv420p",
-                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", str(tmp)],
-            timeout=3600)
+
+    def run(e):
+        return _ff(ff, ["-y", "-ss", f"{a:.3f}", "-i", str(src), "-t", f"{b - a:.3f}",
+                        "-map", "0:v:0", "-map", "0:a?", *encoder_args(e, quality),
+                        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", str(tmp)],
+                   timeout=3600)
+    r = run(enc)
+    if (r.returncode != 0 or not tmp.exists()) and encoder_args(enc, quality) != encoder_args("cpu", quality):
+        log.warning("trim with %s failed, using the CPU: %s", enc, r.stderr.decode(errors="ignore")[-300:])
+        r = run("cpu")      # the graphics card's encoder said no (busy, or an old driver): still trim it
     if r.returncode != 0 or not tmp.exists():
         tmp.unlink(missing_ok=True)
         raise RuntimeError(r.stderr.decode(errors="ignore")[-300:] or "ffmpeg failed")

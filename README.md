@@ -115,7 +115,7 @@ Echo is made by one person, and it's open source so anyone can help.
 
 ## Support Echo
 
-Echo is free. If it saved a moment you love, you can [buy me a coffee on Ko-fi](https://ko-fi.com/bogzie) ☕.
+Echo is free. If it saved a moment you love, you can [buy me a coffee on Ko-fi](https://ko-fi.com/echocapture) ☕.
 
 ---
 

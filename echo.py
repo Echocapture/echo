@@ -46,7 +46,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V46"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V47"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -789,7 +789,7 @@ def find_ffmpeg(name):
 # latest release and downloads the Echo-Setup .exe attached to it), or UPDATE_URL: any web address
 # serving {"version": "2.2.0", "url": "https://.../Echo-Setup.exe", "notes": "...", "sha256": "..."}.
 UPDATE_REPO = "Echocapture/echo"
-SUPPORT_URL = "https://ko-fi.com/bogzie"    # "Support Echo on Ko-fi" in the tray menu
+SUPPORT_URL = "https://ko-fi.com/echocapture"    # "Support Echo on Ko-fi" in the tray menu
 UPDATE_URL = ""
 UPDATE_FEED = (os.environ.get("ECHO_UPDATE_FEED") or UPDATE_URL
                or (f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest" if UPDATE_REPO else ""))
@@ -979,7 +979,7 @@ _names_taken = set()    # file names handed out to saves that may still be writi
 # Recorder: rolling buffer of short .ts segments, written by one ffmpeg process
 # ----------------------------------------------------------------------------
 # a faster way that turned out not to work here falls back to the plainer way for the same card
-ENCODER_FALLBACK = {"amf_direct": ["amf"], "qsv_direct": ["qsv"]}
+ENCODER_FALLBACK = {"amf_direct": ["amf"], "qsv_direct": ["qsv"], "nvenc_cuda": ["nvenc"]}
 
 
 class Recorder:
@@ -1035,9 +1035,13 @@ class Recorder:
         download = ["-vf", dl + "format=nv12"]
         rate = ["-maxrate", f"{mb}M", "-bufsize", f"{mb * 2}M"]
         gop = ["-g", str(fps), "-bf", "0"]
+        nvenc = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", q, "-b:v", "0", *rate, *gop]
+        if enc == "nvenc_cuda":     # NVIDIA, smaller resolution: shrunk on the graphics card (CUDA)
+            # instead of on the CPU - about half the CPU use, steadier, and a little sharper. (The
+            # card converts the colours itself, so no colour tags are forced here.)
+            return ["-init_hw_device", "cuda=echo_cu", "-filter_hw_device", "echo_cu", *src],                 ["-vf", f"hwdownload,format=bgra,hwupload_cuda,scale_cuda=w={w}:h={h}", *nvenc]
         if enc == "nvenc":
-            return src, [*(download if shrink else []), *tags, "-c:v", "h264_nvenc", "-preset", "p4",
-                         "-rc", "vbr", "-cq", q, "-b:v", "0", *rate, *gop]
+            return src, [*(download if shrink else []), *tags, *nvenc]
         hd = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
         if enc == "amf_direct":     # AMD at full size: the captured frames go straight to the encoder,
             # which turns them into video itself (nothing copied through the CPU)
@@ -1067,11 +1071,13 @@ class Recorder:
         wanted = self.cfg.get("encoder", "auto")
         # graphics-card encoders first (NVIDIA, AMD, Intel), each with its fastest way tried first;
         # the CPU only when none works. A short test recording picks the first that works here.
-        order = (["nvenc", "amf_direct", "amf", "qsv_direct", "qsv", "cpu", "gdi"] if wanted == "auto" else
-                 [wanted, *ENCODER_FALLBACK.get(wanted, [])])
+        order = (["nvenc_cuda", "nvenc", "amf_direct", "amf", "qsv_direct", "qsv", "cpu", "gdi"] if wanted == "auto"
+                 else ["nvenc_cuda", "nvenc"] if wanted == "nvenc" else [wanted, *ENCODER_FALLBACK.get(wanted, [])])
         size, screen = recording_size(self.cfg)
         if size != screen and "amf_direct" in order:
             order.remove("amf_direct")      # shrinking needs the frames on the CPU for AMD anyway
+        if size == screen and "nvenc_cuda" in order:
+            order.remove("nvenc_cuda")      # full size: NVIDIA takes the frames straight from the screen
         for enc in order:
             src, vargs = self._video_args(enc)
             cmd = [self.ff, "-hide_banner", "-loglevel", "error", *src, "-frames:v", "5",
