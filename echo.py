@@ -46,7 +46,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V47"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V48"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -1291,24 +1291,52 @@ class Recorder:
             if dur < 1:
                 raise RuntimeError("Nothing has been recorded yet.")
             tmp = out.with_name(out.name + ".part")
+            # +faststart writes the clip and then rewrites it, so on a slow drive (a USB hard
+            # drive, a network share) build it on the buffer's drive and copy it over once.
+            stage = self._stage_path(out, chosen)
+            built = stage or tmp
             inp, cwd, lst = self._ff_input(chosen)
             try:
                 cmd = [self.ff, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{ss:.3f}", *inp,
                        "-t", f"{dur:.3f}", "-map", "0:v", "-map", "0:a?", "-c", "copy",
-                       "-movflags", "+faststart", "-f", "mp4", str(tmp)]
+                       "-movflags", "+faststart", "-f", "mp4", str(built)]
                 r = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=900, creationflags=NO_WINDOW)
+                if r.returncode != 0 or not built.exists():
+                    raise RuntimeError(r.stderr.decode(errors="ignore")[-400:] or "ffmpeg failed")
+                if lst:   # joined across a restart: the moments while it restarted aren't in the clip
+                    dur = media.probe(self.ff, built)[0] or dur
+                if stage:
+                    shutil.copyfile(stage, tmp)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
             finally:
                 if lst:
                     lst.unlink(missing_ok=True)
-            if r.returncode != 0 or not tmp.exists():
-                tmp.unlink(missing_ok=True)
-                raise RuntimeError(r.stderr.decode(errors="ignore")[-400:] or "ffmpeg failed")
-            if lst:   # joined across a restart: the moments while it restarted aren't in the clip
-                dur = media.probe(self.ff, tmp)[0] or dur
+                if stage:
+                    stage.unlink(missing_ok=True)
             media.safe_replace(tmp, out)
             return dur
         finally:
             self._unprotect(a)
+
+    def _stage_path(self, out, chosen):
+        """Where to build a clip that is saved to another drive than the buffer's, or None to
+        build it in place (same drive, or not enough free space for it here)."""
+        if os.path.splitdrive(str(out))[0].lower() == os.path.splitdrive(str(DATA))[0].lower():
+            return None
+        try:
+            folder = DATA / "saving"
+            folder.mkdir(parents=True, exist_ok=True)
+            for old in folder.glob("*.mp4"):   # left over from a save that was cut short
+                if time.time() - old.stat().st_mtime > 3600:
+                    old.unlink(missing_ok=True)
+            need = sum(p.stat().st_size for _, p in chosen) + 1024 ** 3
+            if shutil.disk_usage(folder).free < need:
+                return None
+            return folder / f"{uuid.uuid4().hex}.mp4"
+        except OSError:
+            return None
 
     def frame_at(self, t, out):
         """Grab a single frame from the buffer (used when a normal screenshot comes out black)."""
