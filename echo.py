@@ -46,7 +46,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V49"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V50"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -2297,7 +2297,7 @@ class Overlay:
             if sky:          # Aero: bright sky at the top fading to a deeper blue
                 f = y / max(1, self.H - 1)
                 rgb = tuple(int(a + (b - a) * f) for a, b in zip(sky[0], sky[1]))
-            col.putpixel((0, y), (*rgb, int(252 * k)))
+            col.putpixel((0, y), (*rgb, int(255 * k)))   # solid below the fade (252 let pages show through)
         img = col.resize((self.W, self.H), Image.NEAREST)
         if T.get("bubbles"):
             img.alpha_composite(self._bubbles())
@@ -3466,7 +3466,7 @@ class Overlay:
 
         # a solid rounded panel (no outline); the tab column is a shade lighter
         shape, _ = self._panel_masks(W, H, r, bw)
-        img = tinted(T["shade"], 250, shape)
+        img = tinted(T["shade"], 255, shape)   # fully solid: at 250 bright pages showed through
         img.alpha_composite(tinted(T["fg"], 9, shape.crop((0, 0, side, H))))
         img.alpha_composite(Image.new("RGBA", (bw, H - 2 * int(r)), fg(34)), (side, int(r)))
         d = ImageDraw.Draw(img, "RGBA")

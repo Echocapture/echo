@@ -470,6 +470,9 @@ class Microphone(Source):
     def run(self):
         import soundcard as sc
         mic = self._device(sc)
+        # the chosen mic was missing (unplugged, or resetting for a moment): the Windows default
+        # stands in, and the chosen one takes over again as soon as it's back
+        standin = bool(self.name) and mic.name != self.name
         stream = open_mic(mic)
         try:
             last_check = time.monotonic()
@@ -481,8 +484,11 @@ class Microphone(Source):
                     time.sleep(0.015)
                 if time.monotonic() - last_check > 2:
                     last_check = time.monotonic()
-                    if not self.name and sc.default_microphone().id != mic.id:
+                    if (not self.name or standin) and sc.default_microphone().id != mic.id:
                         log.info("default microphone changed")
+                        return
+                    if standin and any(m.name == self.name for m in sc.all_microphones()):
+                        log.info("microphone %r is back", self.name)
                         return
         finally:
             stream.close()
