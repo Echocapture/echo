@@ -1,4 +1,4 @@
-ECHO BETA V48
+ECHO BETA V49
 =============
 
 Echo quietly keeps the last 15 minutes of your screen and sound in the

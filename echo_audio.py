@@ -268,9 +268,14 @@ class ProcessLoopback:
         _method(unk, 0, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p))(
             ctypes.byref(IID_IAudioClient), ctypes.byref(client))
         _release(unk)
+        self._start(client, 0x00020000)  # LOOPBACK
+
+    def _start(self, client, extra_flags):
+        """Run an audio client as a 48 kHz 16-bit stereo capture stream (Windows converts
+        from whatever the device itself uses)."""
         self.client = client
         fmt = _WAVEFORMATEX(1, 2, RATE, RATE * 4, 4, 16, 0)  # 16-bit stereo PCM
-        flags = 0x00020000 | 0x00040000 | 0x80000000          # LOOPBACK | EVENTCALLBACK | AUTOCONVERTPCM
+        flags = extra_flags | 0x00040000 | 0x80000000 | 0x08000000  # EVENTCALLBACK | AUTOCONVERTPCM | good resampling
         _method(client, 3, ctypes.c_int, wintypes.DWORD, ctypes.c_longlong, ctypes.c_longlong,
                 ctypes.POINTER(_WAVEFORMATEX), ctypes.c_void_p)(0, flags, 2_000_000, 0, ctypes.byref(fmt), None)
         k32 = ctypes.windll.kernel32
@@ -319,6 +324,55 @@ class ProcessLoopback:
         if self.event:
             ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(self.event))
             self.event = None
+
+
+class DeviceCapture(ProcessLoopback):
+    """Capture from a recording device through Echo's own WASAPI code. Used when soundcard
+    can't open a mic: it only takes devices whose Windows mix format is 32-bit float, and some
+    USB headsets use another one."""
+
+    def __init__(self, device):
+        super().__init__(0, False)
+        self.device = device
+
+    def open(self):
+        from soundcard import mediafoundation as mf
+        pp = self.device._audio_client()          # we own this reference; close() releases it
+        client = ctypes.c_void_p(int(mf._ffi.cast("uintptr_t", pp[0])))
+        try:
+            self._start(client, 0)
+        except Exception:
+            self.close()
+            raise
+
+
+class _SoundcardMic:
+    def __init__(self, device):
+        self.rec = device.recorder(samplerate=RATE, channels=1, blocksize=1024)
+        self.rec.__enter__()
+
+    def read(self, timeout_ms=0):
+        a = self.rec.record(numframes=None)
+        return _stereo(a) if a is not None and len(a) else None
+
+    def close(self):
+        try:
+            self.rec.__exit__(None, None, None)
+        except Exception:
+            pass
+
+
+def open_mic(device):
+    """An open stream from this microphone with read() -> float32 stereo frames or None, and
+    close(). Tries soundcard first, then Echo's own WASAPI code."""
+    try:
+        return _SoundcardMic(device)
+    except Exception as e:
+        log.info("microphone %r: soundcard can't open it (%s: %s); trying Echo's own audio code",
+                 device.name, type(e).__name__, e)
+    cap = DeviceCapture(device)
+    cap.open()
+    return cap
 
 
 # ----------------------------------------------------------------------------
@@ -416,12 +470,13 @@ class Microphone(Source):
     def run(self):
         import soundcard as sc
         mic = self._device(sc)
-        with mic.recorder(samplerate=RATE, channels=1, blocksize=1024) as rec:
+        stream = open_mic(mic)
+        try:
             last_check = time.monotonic()
             while not self.stop.is_set():
-                data = rec.record(numframes=None)
+                data = stream.read(0)
                 if data is not None and len(data):
-                    self.ring.push(_stereo(data))
+                    self.ring.push(data)
                 else:
                     time.sleep(0.015)
                 if time.monotonic() - last_check > 2:
@@ -429,6 +484,8 @@ class Microphone(Source):
                     if not self.name and sc.default_microphone().id != mic.id:
                         log.info("default microphone changed")
                         return
+        finally:
+            stream.close()
 
 
 class MicMeter:
@@ -445,13 +502,25 @@ class MicMeter:
         try:
             import soundcard as sc
             mic = Microphone(None, None, self.name)._device(sc)
-            with mic.recorder(samplerate=RATE, channels=1, blocksize=1024) as rec:
+            stream = open_mic(mic)
+            try:
+                got, last = [], time.monotonic()
                 while not self.stop.is_set():
-                    a = rec.record(numframes=2400)  # 50 ms
+                    a = stream.read(0)
+                    if a is not None and len(a):
+                        got.append(a)
+                    if time.monotonic() - last < 0.05:  # one meter step per 50 ms
+                        time.sleep(0.01)
+                        continue
+                    last = time.monotonic()
+                    a = np.concatenate(got) if got else np.zeros((0, 2), np.float32)
+                    got = []
                     rms = float(np.sqrt(np.mean(np.square(a)))) if len(a) else 0.0
                     db = 20 * np.log10(max(rms, 1e-6))          # -120 .. 0 dB
                     target = min(1.0, max(0.0, (db + 60) / 60))  # -60 dB -> 0, 0 dB -> 1
                     self.level = max(target, self.level * 0.8)   # quick rise, gentle fall
+            finally:
+                stream.close()
         except Exception:
             log.exception("mic meter failed")
             self.level = -1.0  # shown as "can't open this mic"

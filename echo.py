@@ -46,7 +46,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V48"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V49"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -790,6 +790,9 @@ def find_ffmpeg(name):
 # serving {"version": "2.2.0", "url": "https://.../Echo-Setup.exe", "notes": "...", "sha256": "..."}.
 UPDATE_REPO = "Echocapture/echo"
 SUPPORT_URL = "https://ko-fi.com/echocapture"    # "Support Echo on Ko-fi" in the tray menu
+# "Report a bug" in Settings: GitHub's bug form, with this version already filled in
+BUG_URL = ("https://github.com/Echocapture/echo/issues/new?template=bug_report.yml&version="
+           + APP_VERSION.replace(" ", "%20"))
 UPDATE_URL = ""
 UPDATE_FEED = (os.environ.get("ECHO_UPDATE_FEED") or UPDATE_URL
                or (f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest" if UPDATE_REPO else ""))
@@ -2216,6 +2219,9 @@ def setting_rows(cfg):
         SettingRow("whats_new", "What's new", "button",
                    f"What changed in your version, Echo {APP_VERSION}.",
                    ("Show", "tray_whats_new"), icon="\uE946", group=system),
+        SettingRow("report_bug", "Report a bug", "button",
+                   "Something not working right? Tell us on GitHub (needs a free GitHub account).",
+                   ("Report", "report_bug"), icon="\uEBE8", group=system),
     ]
 
 
@@ -5345,6 +5351,16 @@ class App:
                 o.show_news(changes or "error")
 
         threading.Thread(target=work, daemon=True, name="whats-new").start()
+
+    def report_bug(self):
+        o = self.overlay
+        if o and not o.closing:
+            o.open_link(BUG_URL)    # closes the menu so the browser comes to the front
+            return
+        try:
+            os.startfile(BUG_URL)
+        except OSError:
+            log.exception("couldn't open %s", BUG_URL)
 
     def tray_support(self):
         try:
