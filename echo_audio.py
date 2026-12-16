@@ -31,6 +31,9 @@ log = logging.getLogger("Echo")
 RATE = 48000
 CHUNK = 960            # 20 ms per mixer step
 CUSHION = 0.04         # seconds of buffering so small device hiccups never click
+LAG = 0.05             # how old sound is when it's mixed (cushion + Windows); taken back out of the clip
+FADE = 120             # frames (2.5 ms) to blend over where sound starts, stops or skips
+_RAMP = np.linspace(0, 1, FADE, dtype=np.float32)[:, None]
 VOICE_APPS = ("discord.exe", "discordptb.exe", "discordcanary.exe")
 
 
@@ -39,12 +42,15 @@ VOICE_APPS = ("discord.exe", "discordptb.exe", "discordcanary.exe")
 # ----------------------------------------------------------------------------
 class Ring:
     """Thread-safe float32 stereo buffer. It is kept short, so a device whose clock runs
-    a little fast can never push the sound out of sync with the video."""
+    a little fast can never push the sound out of sync with the video. Where sound is missing
+    or has to be skipped, the edges are blended so it never clicks."""
 
     def __init__(self):
         self.parts = collections.deque()
         self.n = 0
         self.lock = threading.Lock()
+        self.ready = False                           # a cushion has built up
+        self.last = np.zeros(2, np.float32)          # the last frame handed out
 
     def push(self, a):
         with self.lock:
@@ -53,8 +59,16 @@ class Ring:
 
     def take(self, n):
         out = np.zeros((n, 2), np.float32)
-        got = 0
         with self.lock:
+            if not self.ready and self.n < max(n, int(RATE * CUSHION)):
+                return out                           # wait for a full cushion, not for a trickle
+            fade_in, self.ready = not self.ready, True
+            if fade_in:                              # start from the newest sound, so it's in sync
+                extra = self.n - max(n, int(RATE * CUSHION))
+                if extra > 0:
+                    q = np.concatenate(self.parts)[extra:]
+                    self.parts, self.n = collections.deque([q]), len(q)
+            got = 0
             while got < n and self.parts:
                 a = self.parts[0]
                 k = min(n - got, len(a))
@@ -65,25 +79,51 @@ class Ring:
                 else:
                     self.parts.popleft()
                 self.n -= k
+            if fade_in:
+                out[:FADE] *= _RAMP
+            if got < n:                              # ran dry: let the sound die away
+                self.ready = False
+                k = min(FADE, n - got)
+                out[got:got + k] = (out[got - 1] if got else self.last) * _RAMP[::-1][:k]
+            self.last = out[-1].copy()
             # drift control: if more than ~120 ms piled up, drop back to the cushion
             if self.n > RATE * (CUSHION + 0.08):
-                drop = self.n - int(RATE * CUSHION)
-                while drop > 0 and self.parts:
-                    a = self.parts[0]
-                    if len(a) <= drop:
-                        self.parts.popleft()
-                        drop -= len(a)
-                        self.n -= len(a)
-                    else:
-                        self.parts[0] = a[drop:]
-                        self.n -= drop
-                        drop = 0
+                q = np.concatenate(self.parts)
+                keep = q[len(q) - int(RATE * CUSHION):].copy()
+                keep[:FADE] = q[:FADE] * (1 - _RAMP) + keep[:FADE] * _RAMP
+                self.parts = collections.deque([keep])
+                self.n = len(keep)
         return out
 
     def clear(self):
         with self.lock:
             self.parts.clear()
             self.n = 0
+            self.ready = False
+
+
+class Limiter:
+    """Game, friends and microphone together can be louder than a clip can hold. Cutting the
+    tops off sounds harsh, so the volume dips for that moment instead and then comes back.
+    Sound that fits is passed through untouched."""
+    STEP = 120                                       # 2.5 ms
+
+    def __init__(self):
+        self.gain = 1.0
+
+    def __call__(self, x):
+        peak = float(np.abs(x).max())
+        if self.gain == 1.0 and peak <= 1.0:
+            return x
+        need = np.minimum(1.0, 0.99 / np.maximum(np.abs(x).reshape(-1, self.STEP * 2).max(axis=1), 1e-9))
+        g = [min(self.gain, need[0])]                # the volume at the edges of each 2.5 ms step
+        for i in range(len(need)):                   # down at once, gently back up (~0.3 s)
+            g.append(min(need[i:i + 2].min(), g[-1] + (1.0 - g[-1]) * 0.01 + 0.0005))
+        curve = np.interp(np.arange(len(x)), np.arange(len(g)) * self.STEP, g).astype(np.float32)
+        if g[0] < self.gain:                         # a peak right at the start: dip over 0.5 ms
+            curve[:24] = np.minimum(np.linspace(self.gain, g[0], 24), 1.0)
+        self.gain = min(1.0, g[-1])
+        return np.clip(x * curve[:, None], -1.0, 1.0)
 
 
 def _stereo(a):
@@ -93,6 +133,21 @@ def _stereo(a):
     if a.shape[1] == 1:
         return np.repeat(a, 2, axis=1)
     return a[:, :2]
+
+
+def audio_priority():
+    """Let Windows run this thread on time even while a game uses the whole CPU. Windows only
+    keeps ~30 ms of per-app sound for Echo: a thread that comes late loses some of it."""
+    try:
+        task = wintypes.DWORD()
+        fn = ctypes.WinDLL("avrt").AvSetMmThreadCharacteristicsW
+        fn.restype = wintypes.HANDLE
+        if not fn(ctypes.c_wchar_p("Pro Audio"), ctypes.byref(task)):
+            k32 = ctypes.WinDLL("kernel32")
+            k32.GetCurrentThread.restype = wintypes.HANDLE
+            k32.SetThreadPriority(wintypes.HANDLE(k32.GetCurrentThread()), 15)   # time critical
+    except Exception:
+        log.exception("couldn't raise the audio priority")
 
 
 # ----------------------------------------------------------------------------
@@ -327,9 +382,9 @@ class ProcessLoopback:
 
 
 class DeviceCapture(ProcessLoopback):
-    """Capture from a recording device through Echo's own WASAPI code. Used when soundcard
-    can't open a mic: it only takes devices whose Windows mix format is 32-bit float, and some
-    USB headsets use another one."""
+    """Capture from a recording device through Echo's own WASAPI code. Any device format works
+    (soundcard only takes 32-bit float ones), and Windows holds 200 ms for us instead of 21, so
+    a busy moment doesn't cost any sound."""
 
     def __init__(self, device):
         super().__init__(0, False)
@@ -364,15 +419,15 @@ class _SoundcardMic:
 
 def open_mic(device):
     """An open stream from this microphone with read() -> float32 stereo frames or None, and
-    close(). Tries soundcard first, then Echo's own WASAPI code."""
-    try:
-        return _SoundcardMic(device)
-    except Exception as e:
-        log.info("microphone %r: soundcard can't open it (%s: %s); trying Echo's own audio code",
-                 device.name, type(e).__name__, e)
+    close(). Tries Echo's own WASAPI code first, then soundcard."""
     cap = DeviceCapture(device)
-    cap.open()
-    return cap
+    try:
+        cap.open()
+        return cap
+    except Exception as e:
+        log.info("microphone %r: Echo's own audio code can't open it (%s: %s); trying soundcard",
+                 device.name, type(e).__name__, e)
+    return _SoundcardMic(device)
 
 
 # ----------------------------------------------------------------------------
@@ -392,6 +447,7 @@ class Source:
         # Every audio thread joins COM itself, so it keeps working after the thread that
         # first loaded soundcard has gone (e.g. when recording restarts after a settings change).
         ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+        audio_priority()
         while not self.stop.is_set():
             try:
                 self.run()
@@ -603,7 +659,9 @@ class AudioEngine:
         # Load soundcard here, on a thread that has not joined COM yet (soundcard's import
         # treats "already joined" as an error), before any source thread uses it.
         import soundcard  # noqa: F401
+        audio_priority()
         self._update()
+        limit = Limiter()
         if self.use_mic:
             self.mic.set(("mic", self.mic_name))
         t0 = time.monotonic()
@@ -612,7 +670,7 @@ class AudioEngine:
         try:
             while not self.stop.is_set():
                 now = time.monotonic()
-                due = int((now - t0 - CUSHION) * RATE)
+                due = int((now - t0 - CUSHION - LAG) * RATE)
                 while produced + CHUNK <= due:
                     out = np.zeros((CHUNK, 2), np.float32)
                     if self.use_game:
@@ -621,14 +679,13 @@ class AudioEngine:
                         out += self.friends.ring.take(CHUNK)
                     if self.use_mic:
                         out += self.mic.ring.take(CHUNK) * self.mic_gain
-                    np.clip(out, -1.0, 1.0, out=out)
-                    self.write((out * 32767).astype("<i2").tobytes())
+                    self.write((limit(out) * 32767).astype("<i2").tobytes())
                     produced += CHUNK
                 if now - last_check > 3:      # Discord started or quit: switch sources
                     last_check = now
                     self._update()
                 # sleep until the next piece is due (instead of waking every few ms)
-                wait = t0 + CUSHION + (produced + CHUNK) / RATE - time.monotonic()
+                wait = t0 + CUSHION + LAG + (produced + CHUNK) / RATE - time.monotonic()
                 time.sleep(min(0.02, max(0.002, wait)))
         finally:
             for ch in (self.game, self.friends, self.mic):

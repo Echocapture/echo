@@ -46,7 +46,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V50"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V51"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -1290,6 +1290,10 @@ class Recorder:
             while time.time() < b + 1.5:  # let the encoder flush the last moments
                 time.sleep(0.2)
             chosen, ss, start = self._span(a, b)
+            # The picture can only begin on a key frame (one a second, from the start of each
+            # piece). Begin there, or the clip would open with sound but no picture yet.
+            early = ss % 1.0
+            ss, start = ss - early, start - early
             dur = b - start
             if dur < 1:
                 raise RuntimeError("Nothing has been recorded yet.")
