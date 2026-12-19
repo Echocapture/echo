@@ -13,7 +13,7 @@ Free and open source · Windows 10 & 11 (64-bit) · [What's new](https://github.
 
 </div>
 
-![The Echo menu over a game](images/1-menu.png)
+![Something great happens, you open Echo and save the last 30 seconds as a clip](images/save-a-moment.gif)
 
 ## What it does
 
@@ -29,7 +29,9 @@ Free and open source · Windows 10 & 11 (64-bit) · [What's new](https://github.
 
 ## A quick tour
 
-**The menu.** Press the shortcut over any game: take a screenshot, save recent gameplay, start a recording or open your captures. Your latest capture is on the left (pictured at the top of this page).
+**The menu.** Press the shortcut over any game: take a screenshot, save recent gameplay, start a recording or open your captures. Your latest capture is on the left.
+
+![The Echo menu over a game](images/1-menu.png)
 
 **Save recent gameplay.** Pick how far back to go. Echo saves what already happened.
 
@@ -41,7 +43,7 @@ Free and open source · Windows 10 & 11 (64-bit) · [What's new](https://github.
 
 **Trim.** Move the start and end, watch the part you picked, and press Enter. Then choose **Save as new clip** (the original stays as it is) or **Replace original** (the original goes to the Recycle Bin, so you can still get it back).
 
-![Trimming a clip](images/4-trim.png)
+![Watching a clip in the menu and trimming it to the best part](images/watch-and-trim.gif)
 
 ![Save as new clip or replace the original](images/4b-trim-save.png)
 
@@ -51,7 +53,7 @@ Free and open source · Windows 10 & 11 (64-bit) · [What's new](https://github.
 
 **Menu styles.** Pick a look in Settings → **Look** → Menu style: Classic, Midnight, Neon, Sunset, Forest, Light, Aero, Aero Night, Forest Glass, Abyss, Bio, Storm or DORFic. Aero and Aero Night are inspired by Frutiger Aero (glossy buttons, sky-blue glass, bubbles); Forest Glass, Abyss, Bio, Storm and DORFic are its dark, moody side. Each one styles the menu, Settings, notices and tray menu together, and the menu changes as you pick.
 
-![Some of the menu styles](images/8-menu-styles.png)
+![Going through the menu styles in Settings](images/menu-styles.gif)
 
 **Notices.** A small notice confirms every save; click it to see the file. While you record, a REC timer shows how long it's been going.
 
