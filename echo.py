@@ -46,7 +46,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V51"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V52"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -2609,8 +2609,9 @@ class Overlay:
         if self.closing or self.mode != "main":
             return
         cur = self.items[self.sel] if self.items else None
-        if cur is not None and cur.cap is not None:
-            select = cur.cap.path
+        if cur is not None and cur.cap is not None:     # on Latest: stay there, also for a newer capture
+            newest = self.app.gallery.recent(1)
+            select = newest[0].path if newest else cur.cap.path
         else:
             select = f"label:{cur.label}" if cur is not None else None
         self.enter_main(select=select)
@@ -2661,6 +2662,7 @@ class Overlay:
             ct.bind("<B1-Motion>", self._card_motion)
             ct.bind("<ButtonRelease-1>", lambda e: setattr(self, "vol_drag", False))
             ct.bind("<MouseWheel>", self._card_wheel)
+            ct.bind("<Leave>", self._card_leave)
             self.card.fade(255, 180)
         self.still = False
         self._clear_card_overlay()   # a photo never gets the video controls; trim's pause is gone
@@ -2794,14 +2796,16 @@ class Overlay:
             self.card.set_overlay(None)
         # 60 fps frames need frequent checks while a video plays; otherwise relax
         playing = p is not None and not p.paused and not self.still
-        self._tick_id = self.top.after(4 if playing else 40, self._tick)
+        pointing = self._seek_hover() is not None      # the time follows the mouse, paused too
+        self._tick_id = self.top.after(4 if playing else 15 if pointing else 40, self._tick)
 
     # -- the controls bar over the video (play/pause, time, seek, volume) ---------------
     def _update_controls(self):
         p, now = self.player, time.monotonic()
         show = p.paused or now < getattr(self, "ctl_until", 0) or getattr(self, "vol_drag", False)
         if show:
-            key = (p.paused, int(p.pos * 4), round(p.volume, 3))  # redraw ~4 times a second
+            # redraw ~4 times a second, and as the mouse moves along the seek bar
+            key = (p.paused, int(p.pos * 4), round(p.volume, 3), self._seek_hover())
             if key != getattr(self, "_ctl_key", None):
                 self._ctl_key = key
                 self.card.set_overlay(self._render_controls())
@@ -2855,6 +2859,17 @@ class Overlay:
             if done >= th:
                 img.alpha_composite(rrect(done, th, th / 2, WHITE), (sx0, cy - th // 2))
             hits["seek"] = (sx0, cy - int(18 * s), sx1, cy + int(18 * s))
+            hover = self._seek_hover()
+            if hover is not None:            # the time a click would jump to, above the mouse
+                hx = max(sx0, min(sx1, hover - card.vx))
+                tip, hf = clock((hx - sx0) / (sx1 - sx0) * dur), ui_font("semibold", 13.5 * s)
+                mark = int(14 * s)
+                img.alpha_composite(rrect(max(2, int(2 * s)), mark, 1, WHITE), (hx - int(s), cy - mark // 2))
+                pw, ph = int(hf.getlength(tip) + 18 * s), int(23 * s)
+                px = max(int(4 * s), min(vw - pw - int(4 * s), hx - pw // 2))
+                py = cy - int(13 * s) - ph
+                img.alpha_composite(rrect(pw, ph, ph / 2, (245, 245, 248, 255)), (px, py))
+                draw_centered(d, px + pw / 2, py + ph / 2, tip, hf, (16, 16, 20, 255))
         # hit areas in the preview window's own coordinates
         oy = vh - bh
         self._ctl_hits = {k: (card.vx + x0, card.vy + oy + y0, card.vx + x1, card.vy + oy + y1)
@@ -2862,6 +2877,41 @@ class Overlay:
         self._ctl_seek_x = (card.vx + sx0, card.vx + sx1)
         self._ctl_vol_x = (card.vx + vx0, card.vx + vx1)
         return (premul_bgra(img), 0, oy)
+
+    def _seek_hover(self):
+        """Where the mouse is along the seek bar (x in the preview window), or None."""
+        m, r = getattr(self, "_card_mouse", None), getattr(self, "_ctl_hits", {}).get("seek")
+        if m is None or r is None or not (self.cap and self.cap.dur) or getattr(self, "vol_drag", False) \
+                or self.mode != "viewer":
+            return None
+        return m[0] if r[0] <= m[0] <= r[2] and r[1] <= m[1] <= r[3] else None
+
+    def _seek_time(self, x):
+        """(the time in the clip at x on the seek bar, how much time two pixels are)"""
+        x0, x1 = self._ctl_seek_x
+        dur = self.cap.dur or 0
+        return max(0.0, min(1.0, (x - x0) / max(1, x1 - x0))) * dur, max(0.25, 2 * dur / max(1, x1 - x0))
+
+    def _card_leave(self, e=None):
+        self._card_mouse = None
+        self._plan_seek()
+
+    def _plan_seek(self):
+        """The mouse rests on the seek bar: get that spot ready, so a click plays on at once."""
+        if getattr(self, "_seek_plan", None):
+            self.top.after_cancel(self._seek_plan)
+            self._seek_plan = None
+        if self._seek_hover() is None:
+            if self.player:
+                self.player.prepare(None)
+            return
+
+        def go():
+            self._seek_plan = None
+            x = self._seek_hover()
+            if x is not None and self.player and not self.closing:
+                self.player.prepare(*self._seek_time(x))
+        self._seek_plan = self.top.after(40, go)
 
     def _ctl_hit(self, e, name):
         r = getattr(self, "_ctl_hits", {}).get(name) if getattr(self, "_ctl_key", None) is not None else None
@@ -2883,6 +2933,8 @@ class Overlay:
         if self.mode != "viewer" or not self.player:
             return
         self.ctl_until = time.monotonic() + 2.5
+        self._card_mouse = (e.x, e.y)
+        self._plan_seek()
         if getattr(self, "vol_drag", False):
             x0, x1 = self._ctl_vol_x
             self.set_volume((e.x - x0) / max(1, x1 - x0))
@@ -2898,9 +2950,8 @@ class Overlay:
             self.vol_drag = True
             self._card_motion(e)
         elif self._ctl_hit(e, "seek"):
-            x0, x1 = self._ctl_seek_x
-            t = max(0.0, min(1.0, (e.x - x0) / max(1, x1 - x0))) * (self.cap.dur or 0)
-            self.player.play(0.0, None, start=t)
+            t, near = self._seek_time(e.x)
+            self.player.play(0.0, None, start=t, near=near)
         else:
             self.toggle_pause()  # click the video: pause / play
 

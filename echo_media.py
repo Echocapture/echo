@@ -265,6 +265,7 @@ class Gallery:
         if c.ready and (c.kind == "image" or dur):
             c.sized = False    # its picture and length are known; only its size is still read
         self._todo.put(c)
+        self.on_change()       # a menu that's open shows it as the latest straight away
 
     def refresh(self, c):
         """Re-read one capture (after its cover changed or it was deleted)."""
@@ -325,6 +326,91 @@ class Gallery:
         self.on_change()
 
 
+_hw = None      # how clips are decoded for the preview (see _hwaccel)
+
+
+def _hwaccel():
+    """NVIDIA's decoder by name where there is one: "auto" tries others first, ~0.1 s slower at
+    every jump. If it can't be used, playing switches to "auto" for good."""
+    global _hw
+    if _hw is None:
+        dll = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32", "nvcuvid.dll")
+        _hw = "cuda" if os.path.exists(dll) else "auto"
+    return _hw
+
+
+class _Ahead:
+    """The decoders for one spot in the clip, started before it's clicked: the first picture and
+    the first bit of sound are ready, and the rest waits (a full pipe pauses ffmpeg)."""
+
+    def __init__(self, player, t):
+        self.player, self.t = player, t
+        self.proc = self.aproc = self.buf = None
+        self.sound = b""
+        self.dead = False
+        self.ready, self.sound_ready = threading.Event(), threading.Event()
+        threading.Thread(target=self._video, daemon=True, name="ahead").start()
+        if player.sound:
+            threading.Thread(target=self._audio, daemon=True, name="ahead-sound").start()
+        else:
+            self.sound_ready.set()
+
+    def _video(self):
+        try:
+            self.proc = p = self.player._open_video(self.t, None)
+            buf = bytearray(self.player.size[0] * self.player.size[1] * 4)
+            if not self.dead and self.player._read_into(p.stdout, buf):
+                self.buf = buf
+        except (OSError, ValueError):
+            pass
+        finally:
+            if self.dead:
+                self.cancel()
+            self.ready.set()
+
+    def _audio(self):
+        try:
+            self.aproc = p = self.player._open_audio(self.t, None)
+            if not self.dead:
+                self.sound = p.stdout.read(AUDIO_CHUNK) or b""
+        except (OSError, ValueError):
+            pass
+        finally:
+            if self.dead:
+                self.cancel()
+            self.sound_ready.set()
+
+    def cancel(self):
+        self.dead = True
+        for p in (self.proc, self.aproc):
+            if p and p.poll() is None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+
+
+def write_sound(out, a):
+    """Play float32 stereo frames on a soundcard player. Its own play() hands Windows the whole
+    free buffer even when there is less to play, and the rest is leftover memory: a burst of
+    static whenever sound starts. This writes exactly what there is."""
+    import soundcard.mediafoundation as mf
+    a = a.astype("float32", copy=False)
+    while len(a):
+        n = min(out._render_available_frames(), len(a))
+        if n <= 0:
+            time.sleep(0.001)
+            continue
+        data = a[:n].tobytes()
+        buf = out._render_buffer(n)
+        mf._ffi.memmove(buf[0], data, len(data))
+        out._render_release(n)
+        a = a[n:]
+
+
+AUDIO_CHUNK = 4096 * 4      # ~85 ms of 48 kHz stereo 16-bit
+
+
 class VideoPlayer:
     """Plays a clip muted as raw BGRA frames (decoded by ffmpeg in the background),
     looping between `a` and `b`. The UI reads `.frame` whenever `.frame_id` changes."""
@@ -342,8 +428,19 @@ class VideoPlayer:
         self._aproc = None
         self.volume = 0.8      # 0..1, read live by the sound thread
         self.sound = True
+        self._ahead = None
 
-    def play(self, a=0.0, b=None, start=None, hold=False):
+    def prepare(self, t, near=0.25):
+        """Get ready to play from `t` (the mouse rests there on the seek bar), so a click carries
+        on at once. None: not needed any more."""
+        old = self._ahead
+        if t is not None and old is not None and abs(old.t - t) <= near / 2:
+            return
+        self._ahead = _Ahead(self, t) if t is not None else None
+        if old is not None:
+            old.cancel()
+
+    def play(self, a=0.0, b=None, start=None, hold=False, near=0.25):
         """Play from `start` (default `a`), looping between a and b. hold=True shows just the
         frame at `start` and stays paused there, silently (resume with play())."""
         self.a, self.b = a, b
@@ -351,10 +448,19 @@ class VideoPlayer:
         self._hold = hold
         self._gen += 1
         self._kill()
-        threading.Thread(target=self._run, args=(self._gen, a if start is None else start),
-                         daemon=True, name="player").start()
+        t = a if start is None else start
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None:
+            if b is None and not hold and abs(ahead.t - t) <= near:
+                t = ahead.t
+            else:
+                ahead.cancel()
+                ahead = None
+        self.pos = t        # the bar jumps there straight away
+        threading.Thread(target=self._run, args=(self._gen, t, ahead), daemon=True, name="player").start()
 
     def stop(self):
+        self.prepare(None)
         self._gen += 1
         self._kill()
         self.frame = None
@@ -369,58 +475,87 @@ class VideoPlayer:
                 except OSError:
                     pass
 
-    def _audio(self, gen, t, dur, go):
+    def _open_audio(self, t, dur):
+        args = [self.ff, "-hide_banner", "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", self.path,
+                "-map", "0:a:0", "-vn"]
+        if dur is not None:
+            args += ["-t", f"{max(0.2, dur):.3f}"]
+        args += ["-f", "s16le", "-ac", "2", "-ar", "48000", "-"]
+        return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                creationflags=NO_WINDOW, bufsize=0)
+
+    def _open_video(self, t, dur):
+        w, h = self.size
+        args = [self.ff, "-hide_banner", "-v", "error", "-hwaccel", _hwaccel(),
+                "-ss", f"{max(0.0, t):.3f}", "-i", self.path, "-map", "0:v:0", "-an"]
+        if dur is not None:
+            args += ["-t", f"{max(0.2, dur):.3f}"]
+        args += ["-vf", f"fps={self.fps},scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2", "-pix_fmt", "bgra", "-f", "rawvideo", "-"]
+        return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                creationflags=NO_WINDOW, bufsize=0)
+
+    def _audio(self, gen, t, dur, go, ready, ahead=None):
+        try:
+            self._play_audio(gen, t, dur, go, ready, ahead)
+        finally:
+            ready.set()      # (no sound in the clip, or no speakers: the picture doesn't wait)
+
+    def _play_audio(self, gen, t, dur, go, ready, ahead):
         """The clip's sound, started together with the first video frame. Pauses with the
         video and follows the volume live. Plays on the default speakers/headset."""
         import ctypes
         import numpy as np
         import soundcard as sc  # load before joining COM: soundcard's import treats that as an error
         ctypes.windll.ole32.CoInitializeEx(None, 0)
-        args = [self.ff, "-hide_banner", "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", self.path,
-                "-map", "0:a:0", "-vn"]
-        if dur is not None:
-            args += ["-t", f"{max(0.2, dur):.3f}"]
-        args += ["-f", "s16le", "-ac", "2", "-ar", "48000", "-"]
         try:
-            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    creationflags=NO_WINDOW, bufsize=0)
+            if ahead is not None:
+                ahead.sound_ready.wait(10)
+            proc = ahead.aproc if ahead is not None and ahead.sound else self._open_audio(t, dur)
         except OSError:
             return
         self._aproc = proc
         # sound gets first call on the CPU, so busy video drawing can't make it stutter
         ctypes.windll.kernel32.SetThreadPriority(ctypes.windll.kernel32.GetCurrentThread(), 2)
-        chunk = 4096 * 4  # ~85 ms of 48 kHz stereo 16-bit
+        chunk = AUDIO_CHUNK
         try:
-            first = proc.stdout.read(chunk)
+            first = ahead.sound if ahead is not None and ahead.sound else proc.stdout.read(chunk)
             if not first:
                 return  # the clip has no sound
-            with sc.default_speaker().player(samplerate=48000, channels=2) as out:
-                if not go.wait(10) or gen != self._gen:
+            with sc.default_speaker().player(samplerate=48000, channels=2, blocksize=1440) as out:
+                ready.set()
+                while not go.wait(0.05):
+                    if gen != self._gen:      # clicked somewhere else meanwhile
+                        return
+                if gen != self._gen:
                     return
-                # soundcard's player crackles unless it is handed same-size pieces of at most
-                # ~2000 frames (measured), so the sound goes out in exact 960-frame (20 ms) pieces;
-                # whatever is left over waits for the next read instead of being played alone.
-                piece_bytes = 960 * 4
-                pending = first
-                ended = False
-                while gen == self._gen:
-                    whole = len(pending) - len(pending) % piece_bytes
-                    if ended:
-                        whole = len(pending) - len(pending) % 4  # play the very end too
-                    for i in range(0, whole, piece_bytes):
-                        while self.paused and gen == self._gen:
-                            time.sleep(0.02)
-                        if gen != self._gen:
-                            break
-                        a = np.frombuffer(pending[i:min(i + piece_bytes, whole)], "<i2").reshape(-1, 2)
-                        out.play(a.astype(np.float32) * (self.volume / 32768.0))
-                    pending = pending[whole:]
-                    if ended:
+                # 10 ms pieces; the volume glides within each one, so starting, pausing, skipping
+                # and the volume bar never click
+                size, pending, ended, gain = 480 * 4, first, False, 0.0
+                while True:
+                    if not ended and len(pending) < 4 * size:
+                        more = proc.stdout.read(chunk)
+                        ended = not more
+                        pending += more or b""
+                    piece = pending[:min(size, len(pending) - len(pending) % 4)]
+                    if not piece:
                         break
-                    more = proc.stdout.read(chunk)
-                    if not more:
-                        ended = True
-                    pending += more
+                    live, paused = gen == self._gen, self.paused
+                    if live and paused and gain == 0.0:
+                        time.sleep(0.01)
+                        continue
+                    last = ended and len(pending) <= size
+                    to = self.volume if live and not paused and not last else 0.0
+                    a = np.frombuffer(piece, "<i2").reshape(-1, 2).astype(np.float32) / 32768.0
+                    write_sound(out, a * np.linspace(gain, to, len(a), dtype=np.float32)[:, None])
+                    gain = to
+                    if not live:
+                        break
+                    if not paused:            # (a piece faded out by a pause is played again after it)
+                        pending = pending[size:]
+                end = time.monotonic() + 0.2  # let the last piece out before the speakers close
+                while out.currentpadding and time.monotonic() < end:
+                    time.sleep(0.002)
         except Exception:
             log.exception("preview sound failed")
         finally:
@@ -439,17 +574,20 @@ class VideoPlayer:
             got += n
         return True
 
-    def _run(self, gen, t):
+    def _run(self, gen, t, ahead=None):
         # precise timers while a video plays (Windows' default ticks are 15.6 ms, which makes
         # 60 fps frames land unevenly); switched back as soon as playback ends
         winmm = ctypes.windll.winmm
         winmm.timeBeginPeriod(1)
         try:
-            self._play_loop(gen, t)
+            self._play_loop(gen, t, ahead)
         finally:
+            if ahead is not None and gen != self._gen:
+                ahead.cancel()
             winmm.timeEndPeriod(1)
 
-    def _play_loop(self, gen, t):
+    def _play_loop(self, gen, t, ahead=None):
+        global _hw
         w, h = self.size
         nbytes = w * h * 4
         # Three reusable frame buffers instead of a new 5 MB block per frame: the UI shows
@@ -457,33 +595,43 @@ class VideoPlayer:
         bufs = [bytearray(nbytes) for _ in range(3)]
         k = 0
         while gen == self._gen:
-            args = [self.ff, "-hide_banner", "-v", "error", "-hwaccel", "auto",
-                    "-ss", f"{max(0.0, t):.3f}", "-i", self.path, "-map", "0:v:0", "-an"]
-            if self.b is not None:
-                args += ["-t", f"{max(0.2, self.b - t):.3f}"]
-            args += ["-vf", f"fps={self.fps},scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2", "-pix_fmt", "bgra", "-f", "rawvideo", "-"]
+            if ahead is not None:
+                while not ahead.ready.wait(0.05) and gen == self._gen:
+                    pass
+                if gen != self._gen:
+                    return
+                if ahead.buf is None:      # that start failed: start again here
+                    ahead.cancel()
+                    ahead = None
+            hw, dur = _hwaccel(), None if self.b is None else self.b - t
             try:
-                p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     creationflags=NO_WINDOW, bufsize=0)
+                p = ahead.proc if ahead is not None else self._open_video(t, dur)
             except OSError:
                 return
             self._proc = p
-            go = threading.Event()  # sound starts together with the first picture
+            go, sound_ready = threading.Event(), threading.Event()  # sound and picture start together
             hold, self._hold = getattr(self, "_hold", False), False
             if self.sound and not hold:
                 threading.Thread(target=self._audio, daemon=True, name="preview-sound",
-                                 args=(gen, t, None if self.b is None else self.b - t, go)).start()
+                                 args=(gen, t, dur, go, sound_ready, ahead)).start()
+            else:
+                sound_ready.set()
             start, n = time.perf_counter(), 0
             while gen == self._gen:
+                if ahead is not None:      # its first picture is here already
+                    bufs[k], ahead = ahead.buf, None
+                    got = True
+                else:
+                    got = False
                 buf = bufs[k]
                 k = (k + 1) % len(bufs)
                 try:
-                    if not self._read_into(p.stdout, buf):
+                    if not got and not self._read_into(p.stdout, buf):
                         break
                 except (OSError, ValueError):
                     break
                 if n == 0:
+                    sound_ready.wait(0.3)
                     start = time.perf_counter()
                     go.set()
                 delay = start + n / self.fps - time.perf_counter()
@@ -506,5 +654,10 @@ class VideoPlayer:
             except OSError:
                 pass
             if n == 0 and gen == self._gen:
+                if hw != "auto":
+                    log.info("preview: the %s decoder didn't start, using auto", hw)
+                    _hw = "auto"
+                    self._hold = hold
+                    continue
                 time.sleep(0.3)  # nothing decoded: don't spin
             t = self.a  # loop back to the start of the range
