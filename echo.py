@@ -46,7 +46,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V52"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V53"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -2226,6 +2226,9 @@ def setting_rows(cfg):
         SettingRow("report_bug", "Report a bug", "button",
                    "Something not working right? Tell us on GitHub (needs a free GitHub account).",
                    ("Report", "report_bug"), icon="\uEBE8", group=system),
+        SettingRow("save_report", "Save a report", "button",
+                   "Makes one file with your PC parts, Echo's settings and logs, to send to whoever is helping "
+                   "you. Nothing is sent by itself.", ("Save", "save_report"), icon="\uE9F9", group=system),
     ]
 
 
@@ -5416,6 +5419,38 @@ class App:
             os.startfile(BUG_URL)
         except OSError:
             log.exception("couldn't open %s", BUG_URL)
+
+    def save_report(self):
+        """Settings > System > Save a report: one text file on the desktop, shown in its folder."""
+        if getattr(self, "_reporting", False):
+            return
+        self._reporting = True
+        if self.overlay and not self.overlay.closing:
+            self.overlay.close(restore_focus=False)
+        toast = self.toasts.show("Making your report…", "This can take a moment", icon=ICON_NEWS, busy=True, ms=0)
+        rec = self.recorder
+        state = (f"capturing: {self.capturing}, recorder: {rec.status}, encoder: {rec.encoder}, "
+                 f"buffered: {rec.buffered_seconds():.0f} s")
+
+        def work():
+            try:
+                import echo_report
+                folder = videos_folder(self.cfg)
+                desk = known_folder("B4BFCC3A-DB2C-424C-B029-7FE99A87C641") or Path.home()
+                scan = self.gallery._scan      # (when, [(mtime, path), ...]) newest first
+                clips = [p for _, p in (scan[1] if scan else []) if p.suffix.lower() in media.VIDEO_EXT][:4]
+                out = echo_report.make(desk / time.strftime("Echo report %Y-%m-%d %H-%M-%S.txt"), APP_VERSION,
+                                       self.cfg, DATA, self.ffmpeg, screen_sizes(), folder, clips, state)
+                self.post(lambda: toast.set("Report saved on your desktop", "Send that file to whoever is helping you",
+                                            icon=ICON_NEWS, on_click=self._reveal(out)))
+                self._reveal(out)()
+            except Exception as e:
+                self.post(toast.dismiss)
+                self._error("Couldn't make the report", e)
+            finally:
+                self._reporting = False
+
+        threading.Thread(target=work, daemon=True, name="report").start()
 
     def tray_support(self):
         try:

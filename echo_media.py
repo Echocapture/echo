@@ -326,17 +326,11 @@ class Gallery:
         self.on_change()
 
 
-_hw = None      # how clips are decoded for the preview (see _hwaccel)
-
-
-def _hwaccel():
-    """NVIDIA's decoder by name where there is one: "auto" tries others first, ~0.1 s slower at
-    every jump. If it can't be used, playing switches to "auto" for good."""
-    global _hw
-    if _hw is None:
-        dll = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32", "nvcuvid.dll")
-        _hw = "cuda" if os.path.exists(dll) else "auto"
-    return _hw
+# Clips are decoded on the processor for the preview: it starts twice as fast as the graphics
+# card's decoder, and takes no graphics memory from a game that is still running (NVIDIA's took
+# up to 1.5 GB while skipping). It stays out of the game's way on the processor, too.
+SOFTWARE = ["-threads", str(max(1, min(4, (os.cpu_count() or 4) // 2)))]
+BELOW_NORMAL = 0x00004000
 
 
 class _Ahead:
@@ -429,6 +423,7 @@ class VideoPlayer:
         self.volume = 0.8      # 0..1, read live by the sound thread
         self.sound = True
         self._ahead = None
+        self._soft = True      # decode on the processor (see SOFTWARE)
 
     def prepare(self, t, near=0.25):
         """Get ready to play from `t` (the mouse rests there on the seek bar), so a click carries
@@ -486,14 +481,14 @@ class VideoPlayer:
 
     def _open_video(self, t, dur):
         w, h = self.size
-        args = [self.ff, "-hide_banner", "-v", "error", "-hwaccel", _hwaccel(),
+        args = [self.ff, "-hide_banner", "-v", "error", *(SOFTWARE if self._soft else ["-hwaccel", "auto"]),
                 "-ss", f"{max(0.0, t):.3f}", "-i", self.path, "-map", "0:v:0", "-an"]
         if dur is not None:
             args += ["-t", f"{max(0.2, dur):.3f}"]
         args += ["-vf", f"fps={self.fps},scale={w}:{h}:force_original_aspect_ratio=decrease,"
                         f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2", "-pix_fmt", "bgra", "-f", "rawvideo", "-"]
         return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                creationflags=NO_WINDOW, bufsize=0)
+                                creationflags=NO_WINDOW | BELOW_NORMAL, bufsize=0)
 
     def _audio(self, gen, t, dur, go, ready, ahead=None):
         try:
@@ -587,7 +582,6 @@ class VideoPlayer:
             winmm.timeEndPeriod(1)
 
     def _play_loop(self, gen, t, ahead=None):
-        global _hw
         w, h = self.size
         nbytes = w * h * 4
         # Three reusable frame buffers instead of a new 5 MB block per frame: the UI shows
@@ -603,7 +597,7 @@ class VideoPlayer:
                 if ahead.buf is None:      # that start failed: start again here
                     ahead.cancel()
                     ahead = None
-            hw, dur = _hwaccel(), None if self.b is None else self.b - t
+            soft, dur = self._soft, None if self.b is None else self.b - t
             try:
                 p = ahead.proc if ahead is not None else self._open_video(t, dur)
             except OSError:
@@ -616,7 +610,7 @@ class VideoPlayer:
                                  args=(gen, t, dur, go, sound_ready, ahead)).start()
             else:
                 sound_ready.set()
-            start, n = time.perf_counter(), 0
+            start, n, behind = time.perf_counter(), 0, False
             while gen == self._gen:
                 if ahead is not None:      # its first picture is here already
                     bufs[k], ahead = ahead.buf, None
@@ -637,6 +631,9 @@ class VideoPlayer:
                 delay = start + n / self.fps - time.perf_counter()
                 if delay > 0:
                     time.sleep(delay)
+                elif delay < -0.5 and soft and n > 30 and not self.paused:
+                    behind = True      # this processor can't keep up with this clip
+                    break
                 while self.paused and gen == self._gen:
                     time.sleep(0.03)
                     start += 0.03
@@ -653,10 +650,17 @@ class VideoPlayer:
                 p.stdout.close()
             except OSError:
                 pass
+            if behind and gen == self._gen:
+                log.info("preview: the processor can't keep up, using the graphics card")
+                self._soft = False
+                if self._aproc:
+                    self._aproc.kill()
+                t = self.pos
+                continue
             if n == 0 and gen == self._gen:
-                if hw != "auto":
-                    log.info("preview: the %s decoder didn't start, using auto", hw)
-                    _hw = "auto"
+                if soft:
+                    log.info("preview: couldn't decode on the processor, using the graphics card")
+                    self._soft = False
                     self._hold = hold
                     continue
                 time.sleep(0.3)  # nothing decoded: don't spin

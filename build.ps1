@@ -28,7 +28,7 @@ Write-Host "Building Echo $version"
 # 1. Echo.exe and its files
 & $Python -m PyInstaller --noconfirm --windowed --name Echo `
     --icon (Join-Path $root "installer\echo.ico") `
-    --collect-data soundcard --hidden-import pystray._win32 --hidden-import echo_audio `
+    --collect-data soundcard --hidden-import pystray._win32 --hidden-import echo_audio --hidden-import echo_report `
     --exclude-module matplotlib --exclude-module scipy `
     --distpath (Join-Path $work "dist") --workpath (Join-Path $work "work") --specpath $work `
     (Join-Path $root "echo.py")
