@@ -634,8 +634,10 @@ class AudioEngine:
          mic     - your microphone
     Runs until `stop` is set or ffmpeg stops reading. `write` receives raw s16le stereo."""
 
-    def __init__(self, write, stop, game=True, friends=False, mic=False, mic_gain=1.0, mic_name=""):
+    def __init__(self, write, stop, game=True, friends=False, mic=False, mic_gain=1.0, mic_name="",
+                 start=None):
         self.write, self.stop = write, stop
+        self.start = start     # time.monotonic() the sound counts from (else: when ffmpeg first reads)
         self.use_game, self.use_friends, self.use_mic = game, friends, mic
         self.mic_gain, self.mic_name = mic_gain, mic_name
         self.game = _Channel(self, "game")
@@ -664,8 +666,8 @@ class AudioEngine:
         limit = Limiter()
         if self.use_mic:
             self.mic.set(("mic", self.mic_name))
-        t0 = time.monotonic()
-        produced = 0
+        t0 = time.monotonic() if self.start is None else self.start
+        produced = 0 if self.start is None else 8192 // 4    # (that first silence counts from start)
         last_check = t0
         try:
             while not self.stop.is_set():

@@ -46,7 +46,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V54"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V55"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -549,6 +549,11 @@ def game_folder(base, name):
 
 def screen_sizes():
     """Pixel size of each screen, main screen first (the order Echo's "Screen 1, 2..." uses)."""
+    return [(w, h) for _, _, _, w, h in screens()]
+
+
+def screens():
+    """(handle, left, top, width, height) of each screen, main screen first."""
     class MONITORINFO(ctypes.Structure):
         _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
                     ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
@@ -560,14 +565,91 @@ def screen_sizes():
         mi = MONITORINFO(); mi.cbSize = ctypes.sizeof(MONITORINFO)
         if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
             r = mi.rcMonitor
-            found.append((not (mi.dwFlags & 1), r.right - r.left, r.bottom - r.top))
+            found.append((not (mi.dwFlags & 1), hmon, r.left, r.top, r.right - r.left, r.bottom - r.top))
         return True
     try:
         user32.EnumDisplayMonitors(None, None, Proc(cb), 0)
     except Exception:
         pass
     found.sort(key=lambda m: m[0])   # the main screen first
-    return [(w, h) for _, w, h in found]
+    return [m[1:] for m in found]
+
+
+# Windows 11's newer screen capture (Windows.Graphics.Capture): each picture comes with the moment it
+# was shown, so Echo can keep exactly the right 60 a second (the older Desktop Duplication grabbed at
+# slightly uneven moments: repeated and skipped pictures, judder). Colours are also right with HDR on,
+# and turned screens come out upright. On Windows 10 it draws a yellow border, so there it isn't used.
+NEW_CAPTURE = sys.getwindowsversion().build >= 22000
+
+
+def as_graph(src, vargs, epoch=None):
+    """Run a lavfi screen capture as a filter graph instead of an input: ffmpeg pauses reading an
+    input that gets more than ~0.1 s ahead of the others, and the sound always arrives ~0.1 s
+    late (it's mixed a little behind so it's complete), so the capture kept pausing and losing
+    pictures (repeats and jumps in clips). A filter graph keeps capturing. With `epoch` (clock
+    seconds) the pictures are timed by the clock from then, like the sound (see _run_session).
+    Returns (input args, what to -map for the video, output args)."""
+    if "lavfi" not in src:
+        return src, "0:v", vargs
+    i = src.index("lavfi")              # ... -f lavfi -i GRAPH
+    graph, src = src[i + 2], src[:i - 1] + src[i + 3:]
+    if epoch is not None:               # first picture: by the clock; the rest keep their spacing
+        name, _, rest = graph.partition(",")
+        graph = (f"{name},setpts='if(eq(N,0),st(9,RTCTIME/1000000-{epoch:.3f}-T));(T+ld(9))/TB'"
+                 + ("," + rest if rest else ""))
+    src = ["-filter_complex_threads" if a == "-filter_threads" else a for a in src]
+    vargs = list(vargs)
+    if "-vf" in vargs:                  # the encoder's own steps go on the end of the graph
+        j = vargs.index("-vf")
+        graph += "," + vargs[j + 1]
+        del vargs[j:j + 2]
+    return [*src, "-filter_complex", graph + "[v]"], "[v]", vargs
+
+
+class Nudger:
+    """A 1-pixel, almost invisible window on a screen, flickered only while the newer capture gets no
+    pictures: it sends a picture only when something on the screen changes, so on a still screen
+    (a paused game, a still desktop) the recording would stall. Hidden the rest of the time, so it
+    never sits over a game."""
+
+    def __init__(self, x, y):
+        self.x, self.y = x, y
+        self.on = False
+        self._stop = threading.Event()
+        threading.Thread(target=self._run, daemon=True, name="nudge").start()
+
+    def close(self):
+        self._stop.set()
+
+    def _run(self):
+        u = user32
+        u.CreateWindowExW.restype = wintypes.HWND
+        u.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                      ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND,
+                                      wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+        u.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, wintypes.BYTE, wintypes.DWORD]
+        # layered | tool window | click-through | topmost | never activated; a plain popup
+        hwnd = u.CreateWindowExW(0x80000 | 0x80 | 0x20 | 0x8 | 0x08000000, "Static", "", 0x80000000,
+                                 self.x, self.y, 1, 1, None, None, None, None)
+        if not hwnd:
+            return
+        msg, shown, a = wintypes.MSG(), False, 1
+        try:
+            while not self._stop.wait(0.05):
+                while u.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):    # (stay responsive)
+                    u.TranslateMessage(ctypes.byref(msg))
+                    u.DispatchMessageW(ctypes.byref(msg))
+                if self.on:
+                    a = 3 - a      # 1/255 <-> 2/255: invisible, but the screen has changed
+                    u.SetLayeredWindowAttributes(hwnd, 0, a, 2)
+                    if not shown:
+                        u.ShowWindow(hwnd, 4)      # SW_SHOWNOACTIVATE
+                        shown = True
+                elif shown:
+                    u.ShowWindow(hwnd, 0)
+                    shown = False
+        finally:
+            u.DestroyWindow(hwnd)
 
 
 def resolution_name(w, h):
@@ -988,6 +1070,11 @@ ENCODER_FALLBACK = {"amf_direct": ["amf"], "qsv_direct": ["qsv"], "nvenc_cuda": 
 class Recorder:
     SEG = 4  # seconds per buffer segment
     SEG_RE = re.compile(r"seg_(\d+)\.ts$")
+    # In the pieces the sound is stored this much later than its picture, and saving moves it
+    # back. ffmpeg pauses the picture capture (lost pictures) whenever the sound's times are more
+    # than ~0.1 s behind the picture's, and the sound always arrives ~0.1 s late (it's mixed a
+    # little behind so it's complete); stored a bit late, it's never behind.
+    SOUND_LATE = 0.15
     LIST = "pieces.csv"      # ffmpeg's own list of the pieces: name, start, end (seconds)
 
     def __init__(self, cfg, ffmpeg):
@@ -997,12 +1084,15 @@ class Recorder:
         self.proc = None
         self.session = None
         self.encoder = None
+        self.grab = "old"        # how the screen is captured: "new" or "old" (see NEW_CAPTURE)
+        self._expected_stop = False
         self.status = "starting"
         self.rec_start = None
         self._protect = []
         self._lock = threading.Lock()
         self._sigs = {}          # buffer folder -> how it was recorded (to know what can be joined)
         self._times = {}         # buffer folder -> when its pieces start (see _piece_time)
+        self._epochs = {}        # buffer folder -> clock time its pictures and sound count from
         self._times_lock = threading.Lock()
 
     # -- lifecycle --------------------------------------------------------
@@ -1023,8 +1113,9 @@ class Recorder:
                 pass
 
     # -- capture ----------------------------------------------------------
-    def _video_args(self, enc):
+    def _video_args(self, enc, grab=None):
         c = self.cfg
+        grab = grab or self.grab
         fps, q, mb = int(c["fps"]), str(c["quality"]), bitrate_cap(c)
         (w, h), screen = recording_size(c)
         shrink = (w, h) != screen
@@ -1035,8 +1126,21 @@ class Recorder:
         sc = f"scale=w={w}:h={h}:flags=bilinear:out_color_matrix=bt709:out_range=tv,"
         tags = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                 "-color_range", "tv"] if shrink else []
-        src = [*threads, "-f", "lavfi",
-               "-i", f"ddagrab=output_idx={int(c['monitor'])}:framerate={fps}:draw_mouse=1"]
+        if grab == "new":
+            # every picture the screen shows, then the `fps` ones that fall nearest each 1/fps
+            # of a second. A picture that lands right on the edge between two could flip back and
+            # forth (judder when the game's rate is a whole multiple of `fps`), so the edges shift
+            # a little away from pictures that come too close to them.
+            mon = screens()
+            hmon = mon[int(c["monitor"])][0] if 0 <= int(c["monitor"]) < len(mon) else mon[0][0]
+            pick = (f"setpts='st(1,T*{fps}-ld(0));st(2,floor(ld(1)+0.5));st(3,ld(1)-ld(2));"
+                    f"st(0,ld(0)+0.08*(gt(ld(3),0.42)-lt(ld(3),-0.42)));"
+                    f"st(0,ld(0)-sgn(ld(0))*gt(abs(ld(0)),0.75));ld(2)/{fps}/TB',fps={fps}")
+            src = [*threads, "-f", "lavfi", "-i",
+                   f"gfxcapture=hmonitor={int(hmon or 0)}:max_framerate=1000:capture_cursor=1,{pick}"]
+        else:
+            src = [*threads, "-f", "lavfi",
+                   "-i", f"ddagrab=output_idx={int(c['monitor'])}:framerate={fps}:draw_mouse=1"]
         dl = "hwdownload,format=bgra," + (sc if shrink else "")
         download = ["-vf", dl + "format=nv12"]
         rate = ["-maxrate", f"{mb}M", "-bufsize", f"{mb * 2}M"]
@@ -1084,19 +1188,56 @@ class Recorder:
             order.remove("amf_direct")      # shrinking needs the frames on the CPU for AMD anyway
         if size == screen and "nvenc_cuda" in order:
             order.remove("nvenc_cuda")      # full size: NVIDIA takes the frames straight from the screen
-        for enc in order:
-            src, vargs = self._video_args(enc)
-            cmd = [self.ff, "-hide_banner", "-loglevel", "error", *src, "-frames:v", "5",
-                   *vargs, "-f", "null", "-"]
-            try:
-                r = subprocess.run(cmd, capture_output=True, timeout=20, creationflags=NO_WINDOW)
-                if r.returncode == 0:
-                    log.info("using encoder %s", enc)
-                    return enc
-                log.info("encoder %s unavailable: %s", enc, r.stderr.decode(errors="ignore")[-300:])
-            except Exception as e:
-                log.info("encoder %s failed: %s", enc, e)
+        nudge = self._nudger()
+        nudge.on = True        # (the test needs pictures even if the screen is still)
+        try:
+            for enc in order:
+                # the newer capture gets a second try, a moment later: ffmpeg's can crash when
+                # another program starts capturing the same screen at the same instant
+                tries = ("new", "new", "old") if NEW_CAPTURE and enc != "gdi" else ("old",)
+                for n, grab in enumerate(tries):
+                    if n and grab == tries[n - 1] and self.stop_evt.wait(1):
+                        break
+                    src, vmap, vargs = as_graph(*self._video_args(enc, grab))
+                    cmd = [self.ff, "-hide_banner", "-loglevel", "error", *src, "-map", vmap,
+                           "-frames:v", "5", *vargs, "-f", "null", "-"]
+                    try:
+                        r = subprocess.run(cmd, capture_output=True, timeout=20, creationflags=NO_WINDOW)
+                        if r.returncode == 0:
+                            log.info("using encoder %s, %s screen capture", enc, grab)
+                            self.grab = grab
+                            return enc
+                        log.info("encoder %s (%s capture) unavailable (%s): %s", enc, grab, r.returncode,
+                                 r.stderr.decode(errors="ignore")[-300:])
+                    except Exception as e:
+                        log.info("encoder %s (%s capture) failed: %s", enc, grab, e)
+        finally:
+            nudge.close()
         raise RuntimeError("No working screen capture / video encoder found.")
+
+    def _nudger(self):
+        mon = screens()
+        i = int(self.cfg.get("monitor", 0))
+        _, x, y, _, _ = mon[i] if 0 <= i < len(mon) else (mon[0] if mon else (0, 0, 0, 0, 0))
+        return Nudger(x, y)
+
+    def _watch_pictures(self, proc, nudge):
+        """Read ffmpeg's progress. While no new picture comes in, flicker the nudge window; if the
+        screen still sends nothing (it's asleep or off), start the capture again after a while,
+        so it doesn't catch up on minutes of the same picture when the screen comes back."""
+        last, since = -1, time.monotonic()
+        for line in iter(proc.stdout.readline, b""):
+            m = re.match(rb"frame=(\d+)", line)
+            if not m:
+                continue
+            n, now = int(m.group(1)), time.monotonic()
+            if n != last:
+                last, since = n, now
+            nudge.on = now - since > 0.4
+            if now - since > 10 and proc.poll() is None:
+                log.info("no pictures from the screen for 10 s; starting the capture again")
+                self._expected_stop = True
+                proc.kill()
 
     def _supervise(self):
         try:
@@ -1108,9 +1249,15 @@ class Recorder:
         quick_fails = 0
         while not self.stop_evt.is_set():
             began = time.monotonic()
+            self._expected_stop = False
             self._run_session()
             # back quickly after a one-off stop (less gameplay missing); slower if it keeps failing
             quick_fails = quick_fails + 1 if time.monotonic() - began < 15 else 0
+            if self._expected_stop:
+                quick_fails = 0
+            if quick_fails >= 3 and self.grab == "new":     # passed the test, fails for real
+                log.warning("the newer screen capture keeps stopping, using the older one")
+                self.grab, quick_fails = "old", 0
             if quick_fails >= 3 and self.encoder in ENCODER_FALLBACK:   # passed the test, fails for real
                 log.warning("encoder %s keeps stopping, using %s", self.encoder, ENCODER_FALLBACK[self.encoder][0])
                 self.encoder, quick_fails = ENCODER_FALLBACK[self.encoder][0], 0
@@ -1137,12 +1284,19 @@ class Recorder:
             if old != d and self._sigs.get(old.name) != sig:
                 shutil.rmtree(old, ignore_errors=True)
                 self._sigs.pop(old.name, None)
-        cmd = [self.ff, "-hide_banner", "-loglevel", "error", *src]
+        # Captured in a filter graph, the pictures' times no longer start where the sound's do
+        # (ffmpeg starts the sound first), so both are timed by the clock instead: seconds since
+        # `epoch`, when ffmpeg is started. The sound engine counts its samples from then too.
+        epoch, self._audio_start = round(time.time(), 3), time.monotonic() - self.SOUND_LATE
+        src, vmap, vargs = as_graph(src, vargs, epoch)
+        clock = vmap == "[v]"
+        cmd = [self.ff, "-hide_banner", "-loglevel", "error", *(["-copyts"] if clock else []), *src]
         if audio:
             cmd += ["-thread_queue_size", "4096",
                     "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"]
-        cmd += ["-map", "0:v"] + (["-map", "1:a", "-af", "aresample=async=1000",
-                                   "-c:a", "aac", "-b:a", "192k"] if audio else [])
+        a_in = 0 if clock else 1
+        cmd += ["-map", vmap] + (["-map", f"{a_in}:a", "-af", "aresample=async=1000",
+                                  "-c:a", "aac", "-b:a", "192k"] if audio else [])
         cmd += vargs
         # write every frame to disk straight away: on a still screen (a pause menu, a sleeping
         # monitor) so little comes in that ffmpeg otherwise held the last seconds back, and a
@@ -1154,20 +1308,32 @@ class Recorder:
                 # pieces within a second, and with the same name they replaced each other (holes in clips)
                 "-segment_list", str(d / self.LIST), "-segment_list_type", "csv", str(d / "seg_%06d.ts")]
         log.info("starting capture: %s", " ".join(cmd))
+        new = self.grab == "new"
+        if new:     # progress lines, to see when pictures stop coming (see _watch_pictures)
+            cmd[1:1] = ["-progress", "pipe:1", "-stats_period", "0.25"]
         with open(DATA / "ffmpeg.log", "ab") as errlog:
             self.proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE if audio else subprocess.DEVNULL, bufsize=0,
-                stdout=subprocess.DEVNULL, stderr=errlog, creationflags=NO_WINDOW)
+                stdout=subprocess.PIPE if new else subprocess.DEVNULL, stderr=errlog, creationflags=NO_WINDOW)
         kill_with_us(self.proc)
+        nudge = self._nudger() if new else None
+        if new:
+            threading.Thread(target=self._watch_pictures, args=(self.proc, nudge), daemon=True,
+                             name="pictures").start()
         self.session = d
+        if clock:
+            self._epochs[d.name] = epoch
         self.status = "recording"
         if audio:
-            threading.Thread(target=self._audio_loop, args=(self.proc,), daemon=True,
+            threading.Thread(target=self._audio_loop, args=(self.proc, self._audio_start if clock else None),
+                             daemon=True,
                              name="audio").start()
         self.proc.wait()
+        if nudge:
+            nudge.close()
         self.status = "restarting"
 
-    def _audio_loop(self, proc):
+    def _audio_loop(self, proc, start=None):
         """Feed game sound (and, if turned on, voice chat + microphone) into ffmpeg."""
         try:
             import echo_audio
@@ -1190,7 +1356,7 @@ class Recorder:
             game=bool(self.cfg.get("record_audio", True)),
             mic=bool(self.cfg.get("record_mic", False)),
             mic_gain=float(self.cfg.get("mic_volume", 1.0)),
-            mic_name=str(self.cfg.get("mic_device", "")))
+            mic_name=str(self.cfg.get("mic_device", "")), start=start)
         try:
             engine.run()
         except (BrokenPipeError, OSError):
@@ -1204,6 +1370,8 @@ class Recorder:
         when the first piece was made, plus the piece's place in the recording."""
         with self._times_lock:
             c = self._times.setdefault(folder.name, {"t0": None, "read": 0, "start": {}, "next": (0, 0.0)})
+            if c["t0"] is None and folder.name in self._epochs:
+                c["t0"] = self._epochs[folder.name]      # times in the list are from the epoch
             if c["t0"] is None:
                 try:
                     c["t0"] = (folder / "seg_000000.ts").stat().st_ctime
@@ -1231,6 +1399,9 @@ class Recorder:
                 start, end = map(float, times.split(","))
             except ValueError:
                 continue
+            if m and int(m.group(1)) == 0 and folder.name in self._epochs:
+                start = max(0.0, end - self.SEG)   # the list gives the first piece 0, but it's cut
+                                                   # one piece-length after its first picture
             if m:
                 c["start"][int(m.group(1))] = start
                 c["next"] = (int(m.group(1)) + 1, end)
@@ -1349,9 +1520,12 @@ class Recorder:
             stage = self._stage_path(out, chosen)
             built = stage or tmp
             inp, cwd, lst = self._ff_input(chosen)
+            # sound stored late (see SOUND_LATE): read it from that much further on
+            late = self.SOUND_LATE if chosen[0][1].parent.name in self._epochs else 0
+            sound = ["-ss", f"{ss + late:.3f}", *inp, "-map", "1:a?"] if late else ["-map", "0:a?"]
             try:
                 cmd = [self.ff, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{ss:.3f}", *inp,
-                       "-t", f"{dur:.3f}", "-map", "0:v", "-map", "0:a?", "-c", "copy",
+                       *sound[:-2], "-t", f"{dur:.3f}", "-map", "0:v", *sound[-2:], "-c", "copy",
                        "-movflags", "+faststart", "-f", "mp4", str(built)]
                 r = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=900, creationflags=NO_WINDOW)
                 if r.returncode != 0 or not built.exists():
@@ -1427,6 +1601,68 @@ import io
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 import echo_media as media
+
+
+class BlendDraw(ImageDraw.ImageDraw):
+    """Draws see-through colours OVER what's there. Pillow replaces the pixels instead, so on a
+    solid panel dimmed text (white at 70%) became see-through letters: the desktop behind showed
+    through them (pink labels over a red wallpaper). Solid colours draw as usual."""
+
+    _BOX_KEYS = ("spacing", "align", "direction", "features", "language", "stroke_width",
+                 "embedded_color", "font_size")
+
+    def __init__(self, im):
+        super().__init__(im)
+        self._img = im
+
+    def _over(self, box, colors, paint):
+        """Paint on a clear layer the size of `box`, then lay it on. False if nothing's see-through."""
+        if not any(isinstance(c, tuple) and len(c) == 4 and c[3] < 255 for c in colors):
+            return False
+        W, H = self._img.size
+        x0, y0 = max(0, int(box[0]) - 2), max(0, int(box[1]) - 2)
+        x1, y1 = min(W, int(box[2]) + 3), min(H, int(box[3]) + 3)
+        if x1 > x0 and y1 > y0:
+            first = next(c for c in colors if isinstance(c, tuple))
+            layer = Image.new("RGBA", (x1 - x0, y1 - y0), (*first[:3], 0))  # (no dark rim on edges)
+            paint(ImageDraw.ImageDraw(layer), -x0, -y0)
+            self._img.alpha_composite(layer, (x0, y0))
+        return True
+
+    def text(self, xy, text, fill=None, font=None, anchor=None, **kw):
+        if isinstance(fill, tuple) and len(fill) == 4 and fill[3] < 255:
+            a = fill[3]
+            box = self.textbbox(xy, text, font=font, anchor=anchor,
+                                **{k: v for k, v in kw.items() if k in self._BOX_KEYS})
+
+            def paint(d, ox, oy):
+                d.text((xy[0] + ox, xy[1] + oy), text, fill=(*fill[:3], 255), font=font, anchor=anchor, **kw)
+                d._image.putalpha(d._image.getchannel("A").point(lambda v: v * a // 255))
+            if self._over(box, (fill,), paint):
+                return
+        super().text(xy, text, fill=fill, font=font, anchor=anchor, **kw)
+
+    def _shape(self, name, xy, kw, pad=0):
+        pts = list(xy) if not isinstance(xy[0], (int, float)) else [xy[i:i + 2] for i in range(0, len(xy), 2)]
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        box = (min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad)
+
+        def paint(d, ox, oy):
+            getattr(ImageDraw.ImageDraw, name)(d, [(x + ox, y + oy) for x, y in pts], **kw)
+        if not self._over(box, (kw.get("fill"), kw.get("outline")), paint):
+            getattr(super(), name)(xy, **kw)
+
+    def rectangle(self, xy, **kw):
+        self._shape("rectangle", xy, kw)
+
+    def rounded_rectangle(self, xy, **kw):
+        self._shape("rounded_rectangle", xy, kw)
+
+    def ellipse(self, xy, **kw):
+        self._shape("ellipse", xy, kw)
+
+    def line(self, xy, **kw):
+        self._shape("line", xy, kw, pad=kw.get("width", 1))
 
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 
@@ -2406,7 +2642,7 @@ class Overlay:
 
     def render(self):
         img = self.bg.copy()
-        d = ImageDraw.Draw(img, "RGBA")
+        d = BlendDraw(img)
         self.hits = []
         if self.mode in self.MODES_WITH_ROW:
             self.draw_row(img, d)
@@ -2587,7 +2823,7 @@ class Overlay:
                 card = Image.new("RGBA", (tw, th), bgc("tile"))
                 draw_centered(ImageDraw.Draw(card), tw / 2, th / 2, ICON_PLAY if cap.kind == "video" else ICON_CAMERA,
                               ui_font("icons", 26 * s), fg(90))
-            d = ImageDraw.Draw(card, "RGBA")
+            d = BlendDraw(card)
             f = ui_font("semibold", 12.5 * s)
             text = clock(cap.dur) if cap.kind == "video" and cap.dur else ""
             glyph = ICON_PLAY if cap.kind == "video" else ICON_CAMERA
@@ -2806,7 +3042,7 @@ class Overlay:
         else:
             img.alpha_composite(rrect(d, d, d / 2, bgc("card", 225), fg(60), max(1, round(1.5 * s))), (m, m))
             col = fg()
-        draw_centered(ImageDraw.Draw(img, "RGBA"), img.width / 2, img.height / 2,
+        draw_centered(BlendDraw(img), img.width / 2, img.height / 2,
                       "\uE76B" if step < 0 else "\uE76C", ui_font("icons", 20 * s), col)
         return img, m
 
@@ -2875,7 +3111,7 @@ class Overlay:
             col.putpixel((0, y), int(215 * (y / (bh - 1)) ** 1.2))
         img = Image.new("RGBA", (vw, bh), (0, 0, 0, 255))
         img.putalpha(col.resize((vw, bh)))
-        d = ImageDraw.Draw(img, "RGBA")
+        d = BlendDraw(img)
         cy = bh - int(28 * s)
         dur = max(0.1, self.cap.dur or 0.1)
         # play / pause
@@ -3162,7 +3398,7 @@ class Overlay:
         img = Image.new("RGBA", (d + 2 * m, d + 2 * m), (0, 0, 0, 0))
         img.alpha_composite(shadow_sprite(d, d, d / 2, m // 3, 140), (0, 0))
         img.alpha_composite(rrect(d, d, d / 2, (20, 21, 27, 200), (255, 255, 255, 90), max(1, round(1.5 * s))), (m, m))
-        draw_centered(ImageDraw.Draw(img, "RGBA"), img.width / 2 + int(3 * s), img.height / 2,
+        draw_centered(BlendDraw(img), img.width / 2 + int(3 * s), img.height / 2,
                       ICON_PLAY, ui_font("icons", 38 * s), WHITE)
         ox, oy = (card.vw - img.width) // 2, (card.vh - img.height) // 2
         return (premul_bgra(img), ox, oy)
@@ -3573,7 +3809,7 @@ class Overlay:
         img = tinted(T["shade"], 255, shape)   # fully solid: at 250 bright pages showed through
         img.alpha_composite(tinted(T["fg"], 9, shape.crop((0, 0, side, H))))
         img.alpha_composite(Image.new("RGBA", (bw, H - 2 * int(r)), fg(34)), (side, int(r)))
-        d = ImageDraw.Draw(img, "RGBA")
+        d = BlendDraw(img)
 
         # left: title, the tabs, the version
         tx = int(26 * s)
@@ -3672,7 +3908,7 @@ class Overlay:
         blur = max(2, int(14 * s))
         paste_clipped(img, shadow_sprite(sw, sh, int(22 * s), blur, 170), sx - blur * 3, sy - blur * 3 + int(6 * s))
         img.alpha_composite(rrect(sw, sh, int(22 * s), bgc("panel", 255), fg(30), max(1, round(s))), (sx, sy))
-        d = ImageDraw.Draw(img, "RGBA")
+        d = BlendDraw(img)
         x0, y = sx + pad, sy + pad
         cx, cy = x0 + dia // 2, y + dia // 2
         g = glow_sprite(dia)
@@ -4280,7 +4516,7 @@ def render_toast(s, title, sub="", icon=None, icon_color=None, busy=False, progr
     img = Image.new("RGBA", (w + 2 * m, h + 2 * m), (0, 0, 0, 0))
     img.alpha_composite(shadow_sprite(w, h, h / 2, blur, 150), (0, int(6 * s)))
     img.alpha_composite(rrect(w, h, h / 2, bgc("panel", 242), fg(30), max(1, round(s))), (m, m))
-    d = ImageDraw.Draw(img, "RGBA")
+    d = BlendDraw(img)
     cx, cy = m + padl + dia // 2, m + h // 2
     if icon == "echo":
         draw_echo_mark(img, cx, cy, dia, phase, s)
@@ -4403,7 +4639,7 @@ def render_update_card(s, info, current, hover=None):
     img = Image.new("RGBA", (W + 2 * m, H + 2 * m), (0, 0, 0, 0))
     img.alpha_composite(shadow_sprite(W, H, int(22 * s), blur, 160), (0, int(6 * s)))
     img.alpha_composite(rrect(W, H, int(22 * s), bgc("panel", 246), fg(30), max(1, round(s))), (m, m))
-    d = ImageDraw.Draw(img, "RGBA")
+    d = BlendDraw(img)
     x0, y = m + pad, m + pad
     # heading: the update icon in its glowing circle, the new version and what you have now
     cx, cy = x0 + dia // 2, y + dia // 2
@@ -4513,7 +4749,7 @@ class UpdateCard(Toast):
             r = 22 * s + (h / 2 - 22 * s) * f
             im = Image.new("RGBA", (w + 2 * m, h + 2 * m), (0, 0, 0, 0))
             im.alpha_composite(shadow.resize((w + 2 * m, h + 2 * m), Image.BILINEAR), (0, int(6 * s)))
-            d = ImageDraw.Draw(im, "RGBA")
+            d = BlendDraw(im)
             d.rounded_rectangle((m, m, m + w - 1, m + h - 1), radius=int(r), fill=fill, outline=edge, width=ew)
             if f > 0.88:      # the notice's own content fades in once the shape has nearly arrived
                 c = goal.crop((gm, gm, gm + min(w, tw), gm + min(h, th)))
@@ -4577,7 +4813,7 @@ class RecPill:
         g = glow_sprite(dot)
         paste_clipped(img, g, dx + dot // 2 - g.width // 2, dy + dot // 2 - g.height // 2)
         img.alpha_composite(rrect(dot, dot, dot / 2, RED), (dx, dy))
-        ImageDraw.Draw(img, "RGBA").text((m + int(42 * s), m + h / 2), text, font=f, fill=fg(), anchor="lm")
+        BlendDraw(img).text((m + int(42 * s), m + h / 2), text, font=f, fill=fg(), anchor="lm")
         self.height = h
         sw = self.mgr.app.root.winfo_screenwidth()
         x, y = sw - int(28 * s) - w - m, int(28 * s) - m
@@ -4735,7 +4971,7 @@ class TrayMenu:
         img = Image.new("RGBA", (self.W + 2 * m, self.H + 2 * m), (0, 0, 0, 0))
         img.alpha_composite(shadow_sprite(self.W, self.H, 14 * s, m // 3, 160), (0, int(5 * s)))
         img.alpha_composite(rrect(self.W, self.H, 14 * s, bgc("panel", 246), fg(30), max(1, round(s))), (m, m))
-        d = ImageDraw.Draw(img, "RGBA")
+        d = BlendDraw(img)
         # header: the Echo mark, name and what Echo is doing right now
         ic = int(26 * s)
         hx, hy = m + int(13 * s), m + int(15 * s)
