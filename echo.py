@@ -46,7 +46,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V53"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V54"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -987,7 +987,8 @@ ENCODER_FALLBACK = {"amf_direct": ["amf"], "qsv_direct": ["qsv"], "nvenc_cuda": 
 
 class Recorder:
     SEG = 4  # seconds per buffer segment
-    SEG_RE = re.compile(r"seg_(\d{8}-\d{6})\.ts$")
+    SEG_RE = re.compile(r"seg_(\d+)\.ts$")
+    LIST = "pieces.csv"      # ffmpeg's own list of the pieces: name, start, end (seconds)
 
     def __init__(self, cfg, ffmpeg):
         self.cfg = cfg
@@ -1001,6 +1002,8 @@ class Recorder:
         self._protect = []
         self._lock = threading.Lock()
         self._sigs = {}          # buffer folder -> how it was recorded (to know what can be joined)
+        self._times = {}         # buffer folder -> when its pieces start (see _piece_time)
+        self._times_lock = threading.Lock()
 
     # -- lifecycle --------------------------------------------------------
     def start(self):
@@ -1117,7 +1120,10 @@ class Recorder:
 
     def _run_session(self):
         sid = time.strftime("%Y%m%d-%H%M%S")
-        d = BUFFER_ROOT / sid
+        d, n = BUFFER_ROOT / sid, 1
+        while d.exists():        # restarted within the same second: never write over those pieces
+            n += 1
+            d = BUFFER_ROOT / f"{sid}-{n}"
         d.mkdir(parents=True, exist_ok=True)
         src, vargs = self._video_args(self.encoder)
         audio = any(bool(self.cfg.get(k)) for k in ("record_audio", "record_mic"))
@@ -1144,7 +1150,9 @@ class Recorder:
         # (it has to be set on the pieces themselves: a plain -flush_packets doesn't reach them)
         cmd += ["-f", "segment", "-segment_time", str(self.SEG), "-segment_format", "mpegts",
                 "-segment_format_options", "flush_packets=1",
-                "-strftime", "1", str(d / "seg_%Y%m%d-%H%M%S.ts")]
+                # numbered, not named by the clock: after a hiccup ffmpeg catches up by writing several
+                # pieces within a second, and with the same name they replaced each other (holes in clips)
+                "-segment_list", str(d / self.LIST), "-segment_list_type", "csv", str(d / "seg_%06d.ts")]
         log.info("starting capture: %s", " ".join(cmd))
         with open(DATA / "ffmpeg.log", "ab") as errlog:
             self.proc = subprocess.Popen(
@@ -1191,6 +1199,42 @@ class Recorder:
             log.exception("audio engine stopped")
 
     # -- buffer bookkeeping -------------------------------------------------
+    def _piece_time(self, folder, i):
+        """When piece number `i` of a buffer folder starts (wall clock), or None if not known yet:
+        when the first piece was made, plus the piece's place in the recording."""
+        with self._times_lock:
+            c = self._times.setdefault(folder.name, {"t0": None, "read": 0, "start": {}, "next": (0, 0.0)})
+            if c["t0"] is None:
+                try:
+                    c["t0"] = (folder / "seg_000000.ts").stat().st_ctime
+                except OSError:
+                    return None
+            if i not in c["start"] and i != c["next"][0]:
+                self._read_list(folder, c)
+            n, t = c["next"]
+            return c["t0"] + (c["start"][i] if i in c["start"] else t + (i - n) * self.SEG)
+
+    def _read_list(self, folder, c):
+        """Read the lines ffmpeg added to its list since last time."""
+        try:
+            with open(folder / self.LIST, "rb") as f:
+                f.seek(c["read"])
+                new = f.read()
+        except OSError:
+            return
+        new = new[:new.rfind(b"\n") + 1]
+        c["read"] += len(new)
+        for line in new.decode("ascii", errors="ignore").splitlines():
+            name, _, times = line.partition(",")
+            m = self.SEG_RE.match(name)
+            try:
+                start, end = map(float, times.split(","))
+            except ValueError:
+                continue
+            if m:
+                c["start"][int(m.group(1))] = start
+                c["next"] = (int(m.group(1)) + 1, end)
+
     def segments(self):
         """(start time, path) of every buffered piece, oldest first: the current capture's,
         plus any kept from before a restart (see _run_session)."""
@@ -1206,8 +1250,9 @@ class Recorder:
             for name in names:
                 m = self.SEG_RE.match(name)
                 if m:
-                    t = datetime.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S").timestamp()
-                    out.append((t, folder / name))
+                    t = self._piece_time(folder, int(m.group(1)))
+                    if t is not None:
+                        out.append((t, folder / name))
         out.sort()
         return out
 
@@ -1267,6 +1312,7 @@ class Recorder:
                     if self.session and name != self.session.name and name not in left:
                         shutil.rmtree(BUFFER_ROOT / name, ignore_errors=True)
                         self._sigs.pop(name, None)
+                        self._times.pop(name, None)
             except Exception:
                 log.exception("cleanup error")
 
