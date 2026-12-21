@@ -180,6 +180,7 @@ class Gallery:
         self._todo = queue.Queue()
         self._scan = None             # (when, [(mtime, path), ...]) newest first
         self._scanning = False
+        self._gone = set()            # being deleted: already off the list, maybe still on the disk
         threading.Thread(target=self._worker, daemon=True, name="thumbs").start()
         self._rescan()                # know the latest captures before the menu is first opened
 
@@ -217,8 +218,11 @@ class Gallery:
             finally:
                 with self._lock:
                     self._scanning = False
-            old = self._scan[1] if self._scan else None
-            self._scan = (time.monotonic(), files)
+            with self._lock:
+                self._gone &= {p for _, p in files}    # really gone now: nothing left to hide
+                files = [f for f in files if f[1] not in self._gone]
+                old = self._scan[1] if self._scan else None
+                self._scan = (time.monotonic(), files)
             if old is None or old[:200] != files[:200]:   # first scan, or something changed
                 self.on_change()
         threading.Thread(target=run, daemon=True, name="scan").start()
@@ -254,6 +258,8 @@ class Gallery:
             mtime = path.stat().st_mtime
         except OSError:
             return
+        with self._lock:
+            self._gone.discard(Path(path))
         cached = self._scan
         if cached:   # put it at the front of the known list (no need to walk the folders again)
             files = [(mtime, Path(path))] + [f for f in cached[1] if f[1] != Path(path)]
@@ -266,6 +272,19 @@ class Gallery:
             c.sized = False    # its picture and length are known; only its size is still read
         self._todo.put(c)
         self.on_change()       # a menu that's open shows it as the latest straight away
+
+    def hide(self, path):
+        """You deleted this one: off the list at once, while the file is still being moved."""
+        with self._lock:
+            self._gone.add(path)
+            if self._scan:
+                self._scan = (self._scan[0], [f for f in self._scan[1] if f[1] != path])
+
+    def unhide(self, path):
+        """It couldn't be deleted (or you said No): back on the list."""
+        with self._lock:
+            self._gone.discard(path)
+        self._rescan()
 
     def refresh(self, c):
         """Re-read one capture (after its cover changed or it was deleted)."""

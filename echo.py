@@ -11,7 +11,7 @@
 Keeps the last few minutes of your screen and system audio in a rolling buffer
 (GPU capture and encoding through ffmpeg). Press the hotkey and a menu slides up
 from the bottom of the screen: take a screenshot, save recent gameplay
-(15 seconds up to 15 minutes), or start and stop a recording.
+(15 seconds up to 30 minutes), or start and stop a recording.
 """
 
 import os
@@ -46,7 +46,7 @@ from tkinter import messagebox
 
 APP = "Echo"
 APP_TITLE = "Echo"
-APP_VERSION = "Beta V55"   # V + how many times the build has been updated (+1 per new build)
+APP_VERSION = "Beta V56"   # V + how many times the build has been updated (+1 per new build)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the installed Echo.exe
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP
@@ -607,7 +607,7 @@ def as_graph(src, vargs, epoch=None):
 
 
 class Nudger:
-    """A 1-pixel, almost invisible window on a screen, flickered only while the newer capture gets no
+    """A 1-pixel, almost invisible window on a screen, flickered only while the screen capture gets no
     pictures: it sends a picture only when something on the screen changes, so on a still screen
     (a paused game, a still desktop) the recording would stall. Hidden the rest of the time, so it
     never sits over a game."""
@@ -785,6 +785,7 @@ def clean_config(cfg):
             cfg[k] = list(d) if isinstance(d, list) else d
         elif type(d) is int and type(v) is float:
             cfg[k] = int(v)
+    cfg["buffer_minutes"] = min(cfg["buffer_minutes"], 30)      # (there was a "Last hour" once)
     if cfg["capture_mode"] not in ("always", "games"):
         cfg["capture_mode"] = DEFAULTS["capture_mode"]
     if cfg["encoder"] not in ENCODERS:
@@ -1126,21 +1127,21 @@ class Recorder:
         sc = f"scale=w={w}:h={h}:flags=bilinear:out_color_matrix=bt709:out_range=tv,"
         tags = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                 "-color_range", "tv"] if shrink else []
+        # every picture the screen shows, then the `fps` ones that fall nearest each 1/fps
+        # of a second. A picture that lands right on the edge between two could flip back and
+        # forth (judder when the game's rate is a whole multiple of `fps`), so the edges shift
+        # a little away from pictures that come too close to them.
+        pick = (f"setpts='st(1,T*{fps}-ld(0));st(2,floor(ld(1)+0.5));st(3,ld(1)-ld(2));"
+                f"st(0,ld(0)+0.08*(gt(ld(3),0.42)-lt(ld(3),-0.42)));"
+                f"st(0,ld(0)-sgn(ld(0))*gt(abs(ld(0)),0.75));ld(2)/{fps}/TB',fps={fps}")
         if grab == "new":
-            # every picture the screen shows, then the `fps` ones that fall nearest each 1/fps
-            # of a second. A picture that lands right on the edge between two could flip back and
-            # forth (judder when the game's rate is a whole multiple of `fps`), so the edges shift
-            # a little away from pictures that come too close to them.
             mon = screens()
             hmon = mon[int(c["monitor"])][0] if 0 <= int(c["monitor"]) < len(mon) else mon[0][0]
-            pick = (f"setpts='st(1,T*{fps}-ld(0));st(2,floor(ld(1)+0.5));st(3,ld(1)-ld(2));"
-                    f"st(0,ld(0)+0.08*(gt(ld(3),0.42)-lt(ld(3),-0.42)));"
-                    f"st(0,ld(0)-sgn(ld(0))*gt(abs(ld(0)),0.75));ld(2)/{fps}/TB',fps={fps}")
             src = [*threads, "-f", "lavfi", "-i",
                    f"gfxcapture=hmonitor={int(hmon or 0)}:max_framerate=1000:capture_cursor=1,{pick}"]
         else:
             src = [*threads, "-f", "lavfi",
-                   "-i", f"ddagrab=output_idx={int(c['monitor'])}:framerate={fps}:draw_mouse=1"]
+                   "-i", f"ddagrab=output_idx={int(c['monitor'])}:framerate=480:dup_frames=0:draw_mouse=1,{pick}"]
         dl = "hwdownload,format=bgra," + (sc if shrink else "")
         download = ["-vf", dl + "format=nv12"]
         rate = ["-maxrate", f"{mb}M", "-bufsize", f"{mb * 2}M"]
@@ -1149,7 +1150,9 @@ class Recorder:
         if enc == "nvenc_cuda":     # NVIDIA, smaller resolution: shrunk on the graphics card (CUDA)
             # instead of on the CPU - about half the CPU use, steadier, and a little sharper. (The
             # card converts the colours itself, so no colour tags are forced here.)
-            return ["-init_hw_device", "cuda=echo_cu", "-filter_hw_device", "echo_cu", *src],                 ["-vf", f"hwdownload,format=bgra,hwupload_cuda,scale_cuda=w={w}:h={h}", *nvenc]
+            # (hwupload_cuda opens the card itself: a device given to ffmpeg for all filters also went
+            # to the screen capture, which can't use it, and this way of shrinking never started)
+            return src, ["-vf", f"hwdownload,format=bgra,hwupload_cuda,scale_cuda=w={w}:h={h}", *nvenc]
         if enc == "nvenc":
             return src, [*(download if shrink else []), *tags, *nvenc]
         hd = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
@@ -1172,8 +1175,13 @@ class Recorder:
             return src, ["-vf", dl + "format=yuv420p", *tags, "-c:v", "libx264",
                          "-preset", "veryfast", "-crf", q, *rate, *gop]
         # "gdi": old-style capture for machines where Desktop Duplication is unavailable
-        gdi = [*threads, "-f", "gdigrab", "-framerate", str(fps),
-               "-draw_mouse", "1", "-i", "desktop"]
+        # (only the chosen screen: "desktop" alone is all of them side by side in one picture)
+        mon = screens()
+        area = []
+        if mon:
+            _, x, y, gw, gh = mon[int(c["monitor"])] if 0 <= int(c["monitor"]) < len(mon) else mon[0]
+            area = ["-offset_x", str(x), "-offset_y", str(y), "-video_size", f"{gw // 2 * 2}x{gh // 2 * 2}"]
+        gdi = [*threads, "-f", "gdigrab", "-framerate", str(fps), "-draw_mouse", "1", *area, "-i", "desktop"]
         return gdi, ["-vf", (sc if shrink else "") + "format=yuv420p", *tags, "-c:v", "libx264",
                      "-preset", "veryfast", "-crf", q, *rate, *gop]
 
@@ -1308,16 +1316,15 @@ class Recorder:
                 # pieces within a second, and with the same name they replaced each other (holes in clips)
                 "-segment_list", str(d / self.LIST), "-segment_list_type", "csv", str(d / "seg_%06d.ts")]
         log.info("starting capture: %s", " ".join(cmd))
-        new = self.grab == "new"
-        if new:     # progress lines, to see when pictures stop coming (see _watch_pictures)
+        if clock:     # progress lines, to see when pictures stop coming (see _watch_pictures)
             cmd[1:1] = ["-progress", "pipe:1", "-stats_period", "0.25"]
         with open(DATA / "ffmpeg.log", "ab") as errlog:
             self.proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE if audio else subprocess.DEVNULL, bufsize=0,
-                stdout=subprocess.PIPE if new else subprocess.DEVNULL, stderr=errlog, creationflags=NO_WINDOW)
+                stdout=subprocess.PIPE if clock else subprocess.DEVNULL, stderr=errlog, creationflags=NO_WINDOW)
         kill_with_us(self.proc)
-        nudge = self._nudger() if new else None
-        if new:
+        nudge = self._nudger() if clock else None
+        if clock:
             threading.Thread(target=self._watch_pictures, args=(self.proc, nudge), daemon=True,
                              name="pictures").start()
         self.session = d
@@ -1428,18 +1435,23 @@ class Recorder:
         return out
 
     def _ff_input(self, chosen):
-        """ffmpeg input arguments (and the folder to run in) that join these pieces end to end.
+        """ffmpeg input arguments, the folder to run in and the list file (yours to delete) that
+        join these pieces end to end.
         Pieces of one capture are glued as one stream; pieces from before a restart go in
         through a list, so ffmpeg lines their timestamps up."""
         groups = []
         for _, p in chosen:
-            if groups and groups[-1][0] == p.parent:
+            # (at most 3,500 at a time, about 4 hours: ffmpeg can't have more files open at once)
+            if groups and groups[-1][0] == p.parent and len(groups[-1][1]) < 3500:
                 groups[-1][1].append(p.name)
             else:
                 groups.append((p.parent, [p.name]))
-        if len(groups) == 1:
-            return ["-i", "concat:" + "|".join(groups[0][1])], groups[0][0], None
+        # The names go in a file, not on the command line: Windows allows 32,767 characters there,
+        # which a recording of an hour or two goes past (it then couldn't be saved at all).
         lst = BUFFER_ROOT / f"join-{threading.get_ident()}-{time.monotonic_ns()}.txt"
+        if len(groups) == 1:
+            lst.write_text("\n".join(groups[0][1]) + "\n", encoding="utf-8")
+            return ["-i", f"concatf:../{lst.name}"], groups[0][0], lst
         lst.write_text("".join(f"file 'concat:{'|'.join(f'{d.name}/{n}' for n in names)}'\n"
                                for d, names in groups), encoding="utf-8")
         return ["-f", "concat", "-safe", "0", "-protocol_whitelist", "file,concat",
@@ -1527,10 +1539,11 @@ class Recorder:
                 cmd = [self.ff, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{ss:.3f}", *inp,
                        *sound[:-2], "-t", f"{dur:.3f}", "-map", "0:v", *sound[-2:], "-c", "copy",
                        "-movflags", "+faststart", "-f", "mp4", str(built)]
-                r = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=900, creationflags=NO_WINDOW)
+                r = subprocess.run(cmd, cwd=cwd, capture_output=True, creationflags=NO_WINDOW,
+                                   timeout=900 + sum(p.stat().st_size for _, p in chosen) / 10e6)
                 if r.returncode != 0 or not built.exists():
                     raise RuntimeError(r.stderr.decode(errors="ignore")[-400:] or "ffmpeg failed")
-                if lst:   # joined across a restart: the moments while it restarted aren't in the clip
+                if chosen[0][1].parent != chosen[-1][1].parent:   # joined across a restart: the moments while it restarted aren't in the clip
                     dur = media.probe(self.ff, built)[0] or dur
                 if stage:
                     shutil.copyfile(stage, tmp)
@@ -1538,8 +1551,7 @@ class Recorder:
                 tmp.unlink(missing_ok=True)
                 raise
             finally:
-                if lst:
-                    lst.unlink(missing_ok=True)
+                lst.unlink(missing_ok=True)
                 if stage:
                     stage.unlink(missing_ok=True)
             media.safe_replace(tmp, out)
@@ -1579,15 +1591,18 @@ class Recorder:
         for pieces in (chosen, chosen[:-1]):
             if not pieces:
                 continue
-            inp, cwd, _ = self._ff_input(pieces)
+            inp, cwd, lst = self._ff_input(pieces)
             ss = max(0.0, t - pieces[0][0])
-            r = subprocess.run(base + ["-ss", f"{ss:.3f}", *inp, "-frames:v", "1"] + png, cwd=cwd,
-                               capture_output=True, timeout=60, creationflags=NO_WINDOW)
-            if not out.exists():
-                # Nothing at that exact moment (the screen didn't change, so few frames were
-                # stored): take the last frame there is instead.
-                r = subprocess.run(base + [*inp, "-update", "1"] + png, cwd=cwd, capture_output=True,
-                                   timeout=60, creationflags=NO_WINDOW)
+            try:
+                r = subprocess.run(base + ["-ss", f"{ss:.3f}", *inp, "-frames:v", "1"] + png, cwd=cwd,
+                                   capture_output=True, timeout=60, creationflags=NO_WINDOW)
+                if not out.exists():
+                    # Nothing at that exact moment (the screen didn't change, so few frames were
+                    # stored): take the last frame there is instead.
+                    r = subprocess.run(base + [*inp, "-update", "1"] + png, cwd=cwd, capture_output=True,
+                                       timeout=60, creationflags=NO_WINDOW)
+            finally:
+                lst.unlink(missing_ok=True)
             if out.exists():
                 return
         raise RuntimeError((r.stderr.decode(errors="ignore")[-400:] if r else "") or "ffmpeg failed")
@@ -2466,7 +2481,7 @@ def setting_rows(cfg):
         SettingRow("buffer_minutes", "Keep in the background", "choice",
                    "How far back Save recent gameplay can reach.",
                    [(5, "Last 5 minutes"), (10, "Last 10 minutes"), (15, "Last 15 minutes"),
-                    (30, "Last 30 minutes"), (60, "Last hour")], restart=True, icon="", group=save),
+                    (30, "Last 30 minutes")], restart=True, icon="", group=save),
         SettingRow("quality", "Video quality", "choice", "How much detail videos keep.",
                    [(q, label) for q, label, _ in QUALITY], restart=True, icon="", group=video),
         SettingRow("resolution", "Resolution", "choice",
@@ -2907,7 +2922,10 @@ class Overlay:
         self.mode, self.title = "clips", "Save recent gameplay"
         avail = self.app.recorder.buffered_seconds(self.press.t)
         items = []
-        for sec in self.app.cfg["clip_lengths_seconds"]:
+        lengths = list(self.app.cfg["clip_lengths_seconds"])
+        if self.app.cfg["buffer_minutes"] >= 30 and 1800 not in lengths:
+            lengths.append(1800)       # only when Echo keeps that much
+        for sec in lengths:
             short = sec > avail + self.app.recorder.SEG
             items.append(Item(short_length(sec), f"Last {say_length(sec)}",
                               lambda sec=sec: self.do_clip(sec), glyph=False, dim=short,
@@ -3284,11 +3302,13 @@ class Overlay:
                            sub="You can restore it from the Recycle Bin"),
                       Item(ICON_CLOSE, "Cancel", lambda: self.enter_viewer(self.cap))]
         self.sel = 1
+        self.app.gallery.recent(2)     # the next one's picture is ready if you do delete this
         self.redraw()
 
     def do_delete(self):
         cap = self.cap
         self.stop_player()
+        self.app.gallery.hide(cap.path)     # the next capture takes its place straight away
 
         def work():
             for attempt in range(10):  # the preview may hold the file for a moment
@@ -3296,11 +3316,13 @@ class Overlay:
                     media.recycle(cap.path)
                     break
                 except media.RecycleCancelled:
+                    self.app.gallery.unhide(cap.path)
                     return                 # no Recycle Bin on that drive and you said No: it stays
                 except Exception as e:
                     err = e
                     time.sleep(0.25)
             else:
+                self.app.gallery.unhide(cap.path)
                 self.app.post(lambda: self.app.toasts.show("Couldn't delete", str(err)[:140],
                                                            icon=ICON_ERROR, icon_color=RED, ms=6000))
                 return
@@ -3312,9 +3334,6 @@ class Overlay:
         if card:
             card.fade(0, 140, done=card.destroy)
         self.enter_main()
-        self.items = [it for it in self.items if it.cap is None or it.cap.path != cap.path]
-        self.sel = min(self.sel, len(self.items) - 1)
-        self.redraw()
 
     # trim ---------------------------------------------------------------
     def _timeline_geom(self):

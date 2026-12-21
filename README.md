@@ -17,7 +17,7 @@ Free and open source · Windows 10 & 11 (64-bit) · [What's new](https://github.
 
 ## What it does
 
-- **Save recent gameplay.** The last 15 seconds, 30 seconds, 1, 2, 5 or 15 minutes, saved after it happened.
+- **Save recent gameplay.** The last 15 seconds, 30 seconds, 1, 2, 5, 15 or 30 minutes, saved after it happened.
 - **Screenshots** of the moment you pressed the keys, even in games where normal screenshots come out black.
 - **Recordings** you start and stop yourself.
 - **Game sound and voice chat** in every clip. Your own mic only if you turn it on.

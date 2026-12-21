@@ -1,4 +1,4 @@
-ECHO BETA V55
+ECHO BETA V56
 =============
 
 Echo quietly keeps the last 15 minutes of your screen and sound in the
@@ -77,7 +77,7 @@ System. Click a tab, or press Tab (Shift+Tab goes back). Up/Down (or the mouse
 wheel) moves through the settings and on to the next tab, Left/Right changes a
 value, Enter edits it. You can set:
 the menu shortcut, instant clip and screenshot shortcuts, the folder where
-videos and screenshots are saved, how far back Echo keeps (5 minutes to 1 hour), video
+videos and screenshots are saved, how far back Echo keeps (5 to 30 minutes), video
 quality, resolution (your screen's own size, or smaller: 1440p, 1080p, 720p),
 frame rate, which screen to record, game sound, your microphone
 (on/off, which one and how loud) and starting with Windows. Click the < > arrows or use
